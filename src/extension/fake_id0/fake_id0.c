@@ -1396,6 +1396,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		const char *gid_string;
 		Config *config;
 		int uid, gid;
+		const char *fast_fstat = getenv("PROOT_FAST_FSTAT");
 
 		errno = 0;
 		uid = strtol(uid_string, NULL, 10);
@@ -1435,6 +1436,18 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		config->pending_path = NULL;
 #endif
 
+		/* Fast mode skips fake uid/nlink rewriting for fstat.  This is fine
+		 * for desktop apps, but callers must not enable it during dpkg/apt. */
+		if (fast_fstat != NULL && strcmp(fast_fstat, "1") == 0) {
+			size_t read_index, write_index = 0;
+			for (read_index = 0; filtered_sysnums[read_index].value != PR_void; read_index++) {
+				Sysnum value = filtered_sysnums[read_index].value;
+				if (value == PR_fstat || value == PR_fstat64)
+					continue;
+				filtered_sysnums[write_index++] = filtered_sysnums[read_index];
+			}
+			filtered_sysnums[write_index] = (FilteredSysnum) FILTERED_SYSNUM_END;
+		}
 		extension->filtered_sysnums = filtered_sysnums;
 		return 0;
 	}
