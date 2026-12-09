@@ -154,15 +154,19 @@ static inline int substitute_binding_stat(Tracee *tracee, Finality finality, boo
 		if (status == 0)
 			access.lstat = &statl;
 
-		/* /linkerconfig directory is present and accessible on Android,
-		 * but cannot be stat()'d, use hardcoded stat if access was denied
+#ifdef __ANDROID__
+		/* Some directories, like /linkerconfig and /dev/dri, are present
+		 * and accessible on Android but cannot be stat()'d, use hardcoded
+		 * stat if access was denied
 		 *
 		 * https://github.com/termux/proot/issues/254
 		 */
-		if (status < 0 && errno == EACCES && strcmp(host_path, "/linkerconfig") == 0) {
+		if (status < 0 && errno == EACCES
+		    && (!IS_FINAL(finality) || strcmp(host_path, "/linkerconfig") == 0)) {
 			status = 0;
 			statl.st_mode = S_IFDIR;
 		}
+#endif
 	}
 
 	/* Don't notify extensions during the initialization of a
