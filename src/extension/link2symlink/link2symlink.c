@@ -2771,6 +2771,19 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
 			{ PR_rmdir,		FILTER_SYSEXIT },
 			FILTERED_SYSNUM_END,
 		};
+		const char *fast_fstat = getenv("PROOT_FAST_FSTAT");
+		/* Skipping these rewrites preserves real uid/nlink values; fine for
+		 * desktop apps, but do not enable while running dpkg/apt. */
+		if (fast_fstat != NULL && strcmp(fast_fstat, "1") == 0) {
+			size_t read_index, write_index = 0;
+			for (read_index = 0; filtered_sysnums[read_index].value != PR_void; read_index++) {
+				Sysnum value = filtered_sysnums[read_index].value;
+				if (value == PR_fstat || value == PR_fstat64)
+					continue;
+				filtered_sysnums[write_index++] = filtered_sysnums[read_index];
+			}
+			filtered_sysnums[write_index] = (FilteredSysnum) FILTERED_SYSNUM_END;
+		}
 		extension->filtered_sysnums = filtered_sysnums;
 		return 0;
 	}
