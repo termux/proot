@@ -157,6 +157,31 @@ int launch_process(Tracee *tracee, char *const argv[])
 	return -ENOSYS;
 }
 
+/**
+ * Set the ptrace @options of the tracee @pid, plus PTRACE_O_EXITKILL
+ * when the kernel supports it.  This function returns the result of
+ * ptrace(PTRACE_SETOPTIONS).
+ */
+static long set_ptrace_options(pid_t pid, unsigned long options)
+{
+	long status;
+
+	/* PRoot kills all tracees when it exits or gets a fatal
+	 * signal it can handle, but not when it is killed by SIGKILL
+	 * -- the OOM killer, an Android app that stops its PRoot
+	 * process, ... -- and then the tracees would keep running
+	 * untraced: every syscall of PRoot's seccomp filter fails with
+	 * ENOSYS, or, without seccomp, paths aren't translated at all.
+	 * Let the kernel kill them in this case too.  This option is
+	 * inherited by the auto-attached children.  */
+	status = ptrace(PTRACE_SETOPTIONS, pid, NULL, options | PTRACE_O_EXITKILL);
+	if (status >= 0)
+		return status;
+
+	/* PTRACE_O_EXITKILL requires Linux >= 3.8.  */
+	return ptrace(PTRACE_SETOPTIONS, pid, NULL, options);
+}
+
 /* Send the KILL signal to all tracees when PRoot has received a fatal
  * signal.  */
 static void kill_all_tracees2(int signum, siginfo_t *siginfo UNUSED, void *ucontext UNUSED)
@@ -556,11 +581,11 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			deliver_sigtrap = true;
 
 			/* Try to enable seccomp mode 2...  */
-			status = ptrace(PTRACE_SETOPTIONS, tracee->pid, NULL,
+			status = set_ptrace_options(tracee->pid,
 					default_ptrace_options | PTRACE_O_TRACESECCOMP);
 			if (status < 0) {
 				/* ... otherwise use default options only.  */
-				status = ptrace(PTRACE_SETOPTIONS, tracee->pid, NULL,
+				status = set_ptrace_options(tracee->pid,
 						default_ptrace_options);
 				if (status < 0) {
 					note(tracee, ERROR, SYSTEM, "ptrace(PTRACE_SETOPTIONS)");
