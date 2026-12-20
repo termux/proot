@@ -36,6 +36,7 @@
 #include <sys/xattr.h>   /* getxattr(2), */
 #include <sys/uio.h>     /* UIO_MAXIOV, */
 #include <linux/net.h>   /* SYS_*, */
+#include <linux/netlink.h> /* struct sockaddr_nl, */
 #include <stdint.h>      /* uint8_t, uint32_t, int32_t, */
 #include <talloc.h>      /* talloc_*, */
 
@@ -1290,23 +1291,71 @@ bool prepare_recvmmsg_exit(Tracee *tracee, int fd, word_t address, word_t vlen)
 }
 
 /**
+ * Write the source of the message @tracee received on a fake netlink
+ * socket at @sock_addr, @max_size bytes at most, and its length at
+ * @size_addr: the kernel's address, as netlink reports it, rather than
+ * the one of the socket PRoot sends the replies from (see
+ * deliver_fake_netlink_reply() in enter.c).  Callers drop messages
+ * from any other port, glibc for one.  This function returns -errno if
+ * an error occurred, otherwise 0.
+ */
+static int write_netlink_source(Tracee *tracee, word_t sock_addr, word_t size_addr,
+				word_t max_size)
+{
+	struct sockaddr_nl address;
+	word_t size;
+
+	memset(&address, 0, sizeof(address));
+	address.nl_family = AF_NETLINK;
+
+	size = MIN(max_size, sizeof(address));
+	if (size > 0 && write_data(tracee, sock_addr, &address, size) < 0)
+		return -EFAULT;
+
+	poke_int32(tracee, size_addr, sizeof(address));
+	if (errno != 0)
+		return -errno;
+
+	return 0;
+}
+
+/**
+ * Translate the source of a message @tracee received, see
+ * translate_recvfrom_exit(), at @sock_addr (@max_size bytes at most),
+ * whose length is at @size_addr.  This function returns -errno if an
+ * error occurred, otherwise 0.
+ */
+static int translate_source_exit(Tracee *tracee, word_t sock_addr, word_t size_addr,
+				 word_t max_size)
+{
+	if (tracee->recv_fake_netlink)
+		return write_netlink_source(tracee, sock_addr, size_addr, max_size);
+
+	return translate_socketcall_exit(tracee, sock_addr, size_addr, max_size);
+}
+
+/**
  * Detranslate the source of the message @tracee received through
  * recvfrom(2), as translate_socketcall_exit() does for getsockname(2),
  * now that the kernel returned @result: the guest can reply to it,
- * see translate_send_address().  See prepare_recvfrom_exit() for the
- * meaning of @address and @size_address.
+ * see translate_send_address().  On a fake netlink socket, the source
+ * becomes the kernel's instead (see "recv_fake_netlink" in Tracee).
+ * See prepare_recvfrom_exit() for the meaning of @address and
+ * @size_address.
  */
 void translate_recvfrom_exit(Tracee *tracee, word_t address, word_t size_address, int result)
 {
 	uint32_t *sizes = tracee->recv_name_sizes;
 
 	if (sizes == NULL)
-		return;
+		goto end;
 
 	if (result >= 0)
-		(void) translate_socketcall_exit(tracee, address, size_address, sizes[0]);
+		(void) translate_source_exit(tracee, address, size_address, sizes[0]);
 
 	TALLOC_FREE(tracee->recv_name_sizes);
+end:
+	tracee->recv_fake_netlink = false;
 }
 
 /**
@@ -1319,16 +1368,18 @@ void translate_recvmsg_exit(Tracee *tracee, word_t address, int result)
 	word_t name;
 
 	if (sizes == NULL)
-		return;
+		goto end;
 
 	if (result >= 0) {
 		name = peek_word(tracee, address);
 		if (errno == 0 && name != 0)
-			(void) translate_socketcall_exit(tracee, name, address + sizeof_word(tracee),
-							sizes[0]);
+			(void) translate_source_exit(tracee, name, address + sizeof_word(tracee),
+						     sizes[0]);
 	}
 
 	TALLOC_FREE(tracee->recv_name_sizes);
+end:
+	tracee->recv_fake_netlink = false;
 }
 
 /**
@@ -1344,7 +1395,7 @@ void translate_recvmmsg_exit(Tracee *tracee, word_t address, int result)
 	int i;
 
 	if (sizes == NULL)
-		return;
+		goto end;
 
 	for (i = 0; i < result && (size_t) i < talloc_array_length(sizes); i++) {
 		message = address + i * size;
@@ -1354,11 +1405,13 @@ void translate_recvmmsg_exit(Tracee *tracee, word_t address, int result)
 			break;
 
 		if (name != 0)
-			(void) translate_socketcall_exit(tracee, name, message + sizeof_word(tracee),
-							sizes[i]);
+			(void) translate_source_exit(tracee, name, message + sizeof_word(tracee),
+						     sizes[i]);
 	}
 
 	TALLOC_FREE(tracee->recv_name_sizes);
+end:
+	tracee->recv_fake_netlink = false;
 }
 
 /**

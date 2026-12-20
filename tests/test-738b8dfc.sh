@@ -15,6 +15,13 @@ fi
 # requests written with write(2) were refused, and a non-blocking socket
 # got a blocking substitute.
 #
+# PRoot kept the replies to itself, until a recvfrom(2) or recvmsg(2)
+# came: nothing was in the receive queue of the substitute, so poll(2)
+# and epoll(7) never reported anything to read -- event loops, tokio's
+# for one, waited for ever -- nor did read(2) or recvmmsg(2) get
+# anything, and a thread blocked in recv(2) before the request was sent
+# was never woken up.
+#
 # netlink_deny.so makes the host deny AF_NETLINK to PRoot, as Android
 # does, so the emulation is what the scenarios exercise.  32-bit x86
 # programs make these syscalls through socketcall(2), which wasn't
@@ -55,7 +62,7 @@ if [ ${STATUS} -eq 2 ]; then
 fi
 
 for BINARY in ${BINARIES}; do
-    for SCENARIO in threads copies forks writes nonblocking exec thread-exec; do
+    for SCENARIO in threads copies forks writes nonblocking poll blocked socketcall exec thread-exec; do
         for NO_SECCOMP in "" PROOT_NO_SECCOMP=1; do
             set +e
             OUTPUT=$(env ${NO_SECCOMP} LD_PRELOAD="${DIR}/netlink_deny.so" \

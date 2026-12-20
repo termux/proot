@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -88,36 +90,68 @@ static unsigned int port_id(int fd)
 	return address.nl_pid;
 }
 
+/* Check the datagram of @size bytes at @buffer, received on @fd, is
+ * part of the reply to the request @seq, and return whether it ends
+ * it.  Every message has to be sent to the port the socket is bound
+ * to, as callers check (Go, glibc).  */
+static bool nl_check(int fd, const char *buffer, ssize_t size, unsigned int seq)
+{
+	const struct nlmsghdr *header = (const struct nlmsghdr *) buffer;
+	unsigned int port = port_id(fd);
+
+	if (size < 0)
+		FAIL("fd %d: %s", fd, strerror(errno));
+
+	for (; NLMSG_OK(header, size); header = NLMSG_NEXT(header, size)) {
+		if (header->nlmsg_seq != seq)
+			FAIL("fd %d: sequence %u instead of %u", fd, header->nlmsg_seq, seq);
+		if (header->nlmsg_pid != port)
+			FAIL("fd %d: port %u instead of %u", fd, header->nlmsg_pid, port);
+		if (header->nlmsg_type == NLMSG_ERROR)
+			FAIL("fd %d: NLMSG_ERROR", fd);
+		if (header->nlmsg_type == NLMSG_DONE)
+			return true;
+	}
+
+	return false;
+}
+
 /* Read the reply to the request @seq until NLMSG_DONE.  Return -1 if
- * nothing is pending, 0 otherwise.  Every message has to be sent to
- * the port the socket is bound to, as callers check (Go, glibc).  */
+ * nothing is pending, 0 otherwise.  */
 static int nl_reply(int fd, unsigned int seq)
 {
 	char buffer[16384] __attribute__((aligned(8)));
-	unsigned int port = port_id(fd);
 	int first;
 
 	for (first = 1; ; first = 0) {
-		struct nlmsghdr *header = (struct nlmsghdr *) buffer;
 		ssize_t size;
 
 		size = recv(fd, buffer, sizeof(buffer), 0);
 		if (size < 0 && first && (errno == EAGAIN || errno == EWOULDBLOCK))
 			return -1;
-		if (size < 0)
-			FAIL("recv(%d): %s", fd, strerror(errno));
 
-		for (; NLMSG_OK(header, size); header = NLMSG_NEXT(header, size)) {
-			if (header->nlmsg_seq != seq)
-				FAIL("fd %d: sequence %u instead of %u", fd, header->nlmsg_seq, seq);
-			if (header->nlmsg_pid != port)
-				FAIL("fd %d: port %u instead of %u", fd, header->nlmsg_pid, port);
-			if (header->nlmsg_type == NLMSG_ERROR)
-				FAIL("fd %d: NLMSG_ERROR", fd);
-			if (header->nlmsg_type == NLMSG_DONE)
-				return 0;
-		}
+		if (nl_check(fd, buffer, size, seq))
+			return 0;
 	}
+}
+
+/* Check the source of a message is the kernel, as netlink reports it:
+ * callers drop the messages from any other port (glibc).  */
+static void check_source(const struct sockaddr_nl *source, socklen_t size)
+{
+	if (size != sizeof(*source) || source->nl_family != AF_NETLINK || source->nl_pid != 0)
+		FAIL("source: size %u, family %d, port %u",
+		     (unsigned int) size, source->nl_family, source->nl_pid);
+}
+
+/* Wait for something to read on @fd, as event loops do before they
+ * read anything.  */
+static void wait_readable(int fd)
+{
+	struct pollfd pollfd = { .fd = fd, .events = POLLIN };
+
+	if (poll(&pollfd, 1, 2000) != 1 || (pollfd.revents & POLLIN) == 0)
+		FAIL("poll(%d): nothing to read, revents %#x", fd, pollfd.revents);
 }
 
 static bool nothing_pending(int fd)
@@ -390,6 +424,213 @@ static void nonblocking(void)
 		FAIL("recv(%d) after the reply: %s", fd, strerror(errno));
 }
 
+/* The reply is in the receive queue as soon as the request is sent:
+ * poll(2), epoll(7), read(2) and recvmmsg(2) see it there.  */
+static void polls(void)
+{
+	static char buffers[4][16384] __attribute__((aligned(8)));
+	struct sockaddr_nl sources[4];
+	struct mmsghdr messages[4];
+	struct epoll_event event;
+	struct iovec iov[4];
+	socklen_t size;
+	ssize_t length;
+	int fd, epfd;
+	bool done;
+	int i, n;
+
+	/* poll(2) before each recvmsg(2).  */
+	fd = nl_open(SOCK_NONBLOCK);
+	nl_request(fd, 1);
+	for (done = false; !done; ) {
+		struct msghdr message = { 0 };
+
+		iov[0].iov_base = buffers[0];
+		iov[0].iov_len  = sizeof(buffers[0]);
+		message.msg_name    = &sources[0];
+		message.msg_namelen = sizeof(sources[0]);
+		message.msg_iov     = iov;
+		message.msg_iovlen  = 1;
+
+		wait_readable(fd);
+		length = recvmsg(fd, &message, 0);
+		done = nl_check(fd, buffers[0], length, 1);
+		check_source(&sources[0], message.msg_namelen);
+	}
+
+	/* epoll(7), edge-triggered and set up before the request as
+	 * tokio does, then read(2).  */
+	epfd = epoll_create1(EPOLL_CLOEXEC);
+	event.events  = EPOLLIN | EPOLLET;
+	event.data.fd = fd;
+	if (epfd < 0 || epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) < 0)
+		FAIL("epoll: %s", strerror(errno));
+
+	nl_request(fd, 2);
+	for (done = false; !done; ) {
+		if (epoll_wait(epfd, &event, 1, 2000) != 1 || (event.events & EPOLLIN) == 0)
+			FAIL("epoll_wait(%d): nothing to read", fd);
+
+		while (!done && (length = read(fd, buffers[0], sizeof(buffers[0]))) >= 0)
+			done = nl_check(fd, buffers[0], length, 2);
+		if (!done && errno != EAGAIN && errno != EWOULDBLOCK)
+			FAIL("read(%d): %s", fd, strerror(errno));
+	}
+	close(epfd);
+
+	/* recvmmsg(2).  */
+	nl_request(fd, 3);
+	for (done = false; !done; ) {
+		for (i = 0; i < 4; i++) {
+			iov[i].iov_base = buffers[i];
+			iov[i].iov_len  = sizeof(buffers[i]);
+			memset(&messages[i], 0, sizeof(messages[i]));
+			messages[i].msg_hdr.msg_name    = &sources[i];
+			messages[i].msg_hdr.msg_namelen = sizeof(sources[i]);
+			messages[i].msg_hdr.msg_iov     = &iov[i];
+			messages[i].msg_hdr.msg_iovlen  = 1;
+		}
+
+		n = recvmmsg(fd, messages, 4, 0, NULL);
+		if (n <= 0)
+			FAIL("recvmmsg(%d): %s", fd, n < 0 ? strerror(errno) : "nothing");
+
+		for (i = 0; i < n && !done; i++) {
+			done = nl_check(fd, buffers[i], messages[i].msg_len, 3);
+			check_source(&sources[i], messages[i].msg_hdr.msg_namelen);
+		}
+	}
+	close(fd);
+
+	/* A socket never bound, as musl's getifaddrs() uses it.  */
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0)
+		FAIL("socket: %s", strerror(errno));
+	if (send(fd, request(4), sizeof(struct request), 0) != sizeof(struct request))
+		FAIL("send(%d): %s", fd, strerror(errno));
+	for (done = false; !done; ) {
+		wait_readable(fd);
+		size = sizeof(sources[0]);
+		length = recvfrom(fd, buffers[0], sizeof(buffers[0]), 0,
+				  (struct sockaddr *) &sources[0], &size);
+		done = nl_check(fd, buffers[0], length, 4);
+		check_source(&sources[0], size);
+	}
+	close(fd);
+}
+
+/* A thread already blocked in recv(2) gets the reply to the request
+ * another one sends.  */
+static int blocked_fd;
+
+static void *blocked_reader(void *unused)
+{
+	(void) unused;
+
+	if (nl_reply(blocked_fd, 1) < 0)
+		FAIL("no reply in the thread blocked in recv(2)");
+	return NULL;
+}
+
+static void blocked(void)
+{
+	pthread_t thread;
+
+	blocked_fd = nl_open(0);
+	if (pthread_create(&thread, NULL, blocked_reader, NULL) != 0)
+		FAIL("pthread_create");
+
+	/* Long enough for the thread to block.  */
+	usleep(300000);
+	nl_request(blocked_fd, 1);
+
+	if (pthread_join(thread, NULL) != 0)
+		FAIL("pthread_join");
+}
+
+#ifdef __i386__
+#include <linux/net.h>
+#include <sys/syscall.h>
+
+/* The socket syscalls of 32-bit x86 programs, as glibc makes them when
+ * it is built to support kernels older than 4.3, and as Go does.  */
+static long socketcall(int call, long a, long b, long c, long d, long e, long f)
+{
+	long args[6] = { a, b, c, d, e, f };
+
+	return syscall(SYS_socketcall, call, args);
+}
+
+static void socketcalls(void)
+{
+	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+	char buffer[16384] __attribute__((aligned(8)));
+	struct sockaddr_nl source;
+	struct mmsghdr message;
+	struct iovec iov;
+	socklen_t size;
+	long length;
+	bool done;
+	int fd;
+
+	fd = socketcall(SYS_SOCKET, AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE, 0, 0, 0);
+	if (fd < 0)
+		FAIL("socketcall(SYS_SOCKET): %s", strerror(errno));
+	if (socketcall(SYS_BIND, fd, (long) &kernel, sizeof(kernel), 0, 0, 0) < 0)
+		FAIL("socketcall(SYS_BIND): %s", strerror(errno));
+
+	/* SYS_SENDTO, poll(2), SYS_RECVFROM.  */
+	if (socketcall(SYS_SENDTO, fd, (long) request(1), sizeof(struct request), 0,
+		       (long) &kernel, sizeof(kernel)) != sizeof(struct request))
+		FAIL("socketcall(SYS_SENDTO): %s", strerror(errno));
+	for (done = false; !done; ) {
+		wait_readable(fd);
+		size = sizeof(source);
+		length = socketcall(SYS_RECVFROM, fd, (long) buffer, sizeof(buffer), 0,
+				    (long) &source, (long) &size);
+		done = nl_check(fd, buffer, length, 1);
+		check_source(&source, size);
+	}
+
+	/* SYS_SEND, read(2).  */
+	if (socketcall(SYS_SEND, fd, (long) request(2), sizeof(struct request), 0, 0, 0)
+	    != sizeof(struct request))
+		FAIL("socketcall(SYS_SEND): %s", strerror(errno));
+	for (done = false; !done; ) {
+		wait_readable(fd);
+		done = nl_check(fd, buffer, read(fd, buffer, sizeof(buffer)), 2);
+	}
+
+	/* write(2), SYS_RECVMMSG.  */
+	if (write(fd, request(3), sizeof(struct request)) != sizeof(struct request))
+		FAIL("write(%d): %s", fd, strerror(errno));
+	for (done = false; !done; ) {
+		iov.iov_base = buffer;
+		iov.iov_len  = sizeof(buffer);
+		memset(&message, 0, sizeof(message));
+		message.msg_hdr.msg_name    = &source;
+		message.msg_hdr.msg_namelen = sizeof(source);
+		message.msg_hdr.msg_iov     = &iov;
+		message.msg_hdr.msg_iovlen  = 1;
+
+		if (socketcall(SYS_RECVMMSG, fd, (long) &message, 1, 0, 0, 0) != 1)
+			FAIL("socketcall(SYS_RECVMMSG): %s", strerror(errno));
+		done = nl_check(fd, buffer, message.msg_len, 3);
+		check_source(&source, message.msg_hdr.msg_namelen);
+	}
+}
+#else
+static void socketcalls(void)
+{
+	int fd = nl_open(0);
+
+	/* Only 32-bit x86 has socketcall(2) among the architectures
+	 * the test suite runs on: the other ones make the direct
+	 * syscalls, as everywhere else.  */
+	round_trip(fd, fd, 1);
+}
+#endif
+
 static char *exec_argv[5];
 
 static void exec_check(void)
@@ -437,6 +678,12 @@ int main(int argc, char *argv[])
 		writes();
 	else if (strcmp(mode, "nonblocking") == 0)
 		nonblocking();
+	else if (strcmp(mode, "poll") == 0)
+		polls();
+	else if (strcmp(mode, "blocked") == 0)
+		blocked();
+	else if (strcmp(mode, "socketcall") == 0)
+		socketcalls();
 	else if (strcmp(mode, "exec") == 0)
 		execs(false);
 	else if (strcmp(mode, "thread-exec") == 0)
@@ -446,8 +693,8 @@ int main(int argc, char *argv[])
 		check_udp_at(atoi(argv[3]));
 	}
 	else {
-		fprintf(stderr, "usage: %s threads|copies|forks|writes|nonblocking|exec|thread-exec\n",
-			argv[0]);
+		fprintf(stderr, "usage: %s threads|copies|forks|writes|nonblocking|poll|blocked|"
+			"socketcall|exec|thread-exec\n", argv[0]);
 		return 2;
 	}
 

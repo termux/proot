@@ -52,11 +52,13 @@
  */
 
 #include <errno.h>     /* E*, errno, */
+#include <fcntl.h>     /* open(2), O_*, */
 #include <stdio.h>     /* snprintf(3), sscanf(3), */
 #include <stddef.h>    /* offsetof(3), */
 #include <string.h>    /* memset(3), memcpy(3), */
-#include <unistd.h>    /* readlink(2), close(2), getpid(2), getuid(2), */
-#include <sys/socket.h> /* socket(2), bind(2), recvmsg(2), SCM_CREDENTIALS, */
+#include <time.h>      /* clock_gettime(2), */
+#include <unistd.h>    /* readlink(2), read(2), close(2), getpid(2), getuid(2), */
+#include <sys/socket.h> /* socket(2), bind(2), connect(2), send(2), recvmsg(2), SCM_CREDENTIALS, */
 #include <sys/un.h>    /* struct sockaddr_un, */
 #include <talloc.h>    /* talloc_*, */
 
@@ -380,6 +382,7 @@ static int close_peer(NetlinkSocket *socket)
 	if (socket->peer >= 0)
 		(void) close(socket->peer);
 	socket->peer = -1;
+	socket->linked = NOT_LINKED;
 
 	return 0;
 }
@@ -390,11 +393,62 @@ void close_netlink_peer(NetlinkSocket *socket)
 }
 
 /**
+ * Return 64 bits nobody can guess, for the names in the abstract
+ * name-space: unlike files, they belong to whoever binds them first.
+ */
+static uint64_t unguessable_token(void)
+{
+	static unsigned int count = 0;
+	struct timespec now;
+	uint64_t token = 0;
+	int fd;
+
+	fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, &token, sizeof(token)) != sizeof(token))
+			token = 0;
+		(void) close(fd);
+	}
+
+	/* Unique at least.  */
+	if (token == 0) {
+		(void) clock_gettime(CLOCK_MONOTONIC, &now);
+		token = ((uint64_t) now.tv_sec << 32) ^ (uint64_t) now.tv_nsec
+			^ ((uint64_t) getpid() << 20) ^ count++;
+	}
+
+	return token;
+}
+
+/**
+ * Put in @address and @length a new name for the socket @number of
+ * the fake socket @role.  This function returns -errno if an error
+ * occurred, otherwise 0.
+ */
+static int make_netlink_address(struct sockaddr_un *address, socklen_t *length,
+				unsigned int number, const char *role)
+{
+	int size;
+
+	memset(address, 0, sizeof(*address));
+	address->sun_family = AF_UNIX;
+	size = snprintf(address->sun_path + 1, sizeof(address->sun_path) - 1,
+			"proot-%d-netlink-%u-%s-%016llx", getpid(), number, role,
+			(unsigned long long) unguessable_token());
+	if (size < 0 || (size_t) size >= sizeof(address->sun_path) - 1)
+		return -ENAMETOOLONG;
+	*length = offsetof(struct sockaddr_un, sun_path) + 1 + size;
+
+	return 0;
+}
+
+/**
  * Open the peer of the fake socket @netlink, see the field "peer" of
  * NetlinkSocket, and put in @address and @length the address the
- * substitute has to connect(2) to.  The address is in the abstract
- * name-space, so no file is left behind.  This function returns
- * -errno if an error occurred, otherwise 0.
+ * substitute has to connect(2) to; the address the substitute has to
+ * be bound to goes in the field "address" of @netlink.  Both are in
+ * the abstract name-space, so no file is left behind.  This function
+ * returns -errno if an error occurred, otherwise 0.
  */
 int open_netlink_peer(NetlinkSocket *netlink, struct sockaddr_un *address,
 		      socklen_t *length)
@@ -402,16 +456,17 @@ int open_netlink_peer(NetlinkSocket *netlink, struct sockaddr_un *address,
 	static unsigned int count = 0;
 	const int on = 1;
 	int status;
-	int size;
 	int fd;
 
-	memset(address, 0, sizeof(*address));
-	address->sun_family = AF_UNIX;
-	size = snprintf(address->sun_path + 1, sizeof(address->sun_path) - 1,
-			"proot-%d-netlink-%u", getpid(), count++);
-	if (size < 0 || (size_t) size >= sizeof(address->sun_path) - 1)
-		return -ENAMETOOLONG;
-	*length = offsetof(struct sockaddr_un, sun_path) + 1 + size;
+	status = make_netlink_address(address, length, count, "peer");
+	if (status < 0)
+		return status;
+
+	status = make_netlink_address(&netlink->address, &netlink->address_length,
+				      count, "socket");
+	if (status < 0)
+		return status;
+	count++;
 
 	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (fd < 0)
@@ -427,6 +482,50 @@ int open_netlink_peer(NetlinkSocket *netlink, struct sockaddr_un *address,
 
 	close_peer(netlink);
 	netlink->peer = fd;
+	netlink->linked = LINK_UNKNOWN;
+
+	return 0;
+}
+
+/**
+ * Connect the peer of the fake @socket to its substitute, as soon as
+ * the latter is bound to its address, see the field "address" of
+ * NetlinkSocket.  From then on, the peer receives only what the
+ * substitute sends.  This function returns whether the peer is
+ * connected to the substitute.
+ */
+bool link_netlink_peer(NetlinkSocket *socket)
+{
+	int status;
+
+	if (socket->linked != LINK_UNKNOWN)
+		return socket->linked == LINKED;
+
+	if (socket->peer < 0)
+		return false;
+
+	/* The substitute was bound, or not, by the time its tracees
+	 * got its descriptor.  */
+	status = connect(socket->peer, (struct sockaddr *) &socket->address,
+			 socket->address_length);
+	socket->linked = (status == 0) ? LINKED : NOT_LINKED;
+
+	return socket->linked == LINKED;
+}
+
+/**
+ * Send the @size bytes at @buffer as a datagram to the substitute of
+ * the fake @socket, see link_netlink_peer().  This function returns
+ * -errno if an error occurred (-EAGAIN: no room left for now),
+ * otherwise 0.
+ */
+int write_netlink_peer(NetlinkSocket *socket, const void *buffer, size_t size)
+{
+	if (socket->linked != LINKED)
+		return -ENOTCONN;
+
+	if (send(socket->peer, buffer, size, MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+		return -errno;
 
 	return 0;
 }

@@ -215,7 +215,7 @@ void translate_syscall_exit(Tracee *tracee)
 		switch (call) {
 		case SYS_SOCKET:
 			/* See case PR_socket.  */
-			record_netlink_socket(tracee, (int) syscall_result);
+			record_netlink_socket(tracee, (int) syscall_result, true);
 			goto end;
 
 		case SYS_RECV:
@@ -271,16 +271,6 @@ void translate_syscall_exit(Tracee *tracee)
 
 		case SYS_BIND:
 		case SYS_CONNECT:
-			/* The substitute of a fake netlink socket was
-			 * connected to PRoot instead, with arguments of
-			 * its own.  */
-			if (tracee->pending_netlink_connect) {
-				word_t fd = peek_word(tracee, SYSARG_ADDR(1));
-
-				finish_fake_netlink_connect(tracee, errno == 0 ? (int) fd : -1);
-				goto end;
-			}
-
 			/* Restore the initial parameters: this memory was
 			 * overwritten at the enter stage.  Remember: POKE_WORD
 			 * puts -errno in status and breaks if an error
@@ -904,16 +894,11 @@ void translate_syscall_exit(Tracee *tracee)
 	case PR_socket:
 		/* Record the fd we substituted for an AF_NETLINK request,
 		 * or the NETLINK_ROUTE socket the host granted as is.  */
-		record_netlink_socket(tracee, (int) syscall_result);
+		record_netlink_socket(tracee, (int) syscall_result, false);
 		goto end;
 
 	case PR_bind:
 	case PR_connect:
-		/* The substitute of a fake netlink socket was connected
-		 * to PRoot instead.  */
-		if (tracee->pending_netlink_connect)
-			finish_fake_netlink_connect(tracee, (int) peek_reg(tracee, ORIGINAL, SYSARG_1));
-
 		/* The socket was bound to a temporary path, see
 		 * prepare_long_bind().  */
 		if (tracee->pending_bind != NULL) {

@@ -140,9 +140,14 @@ typedef struct tracee {
 	 * share it too; see syscall/netlink_fds.c, and enter.c /
 	 * exit.c for the intercepts.
 	 *
-	 * The pending_* flags carry the socket(2) PRoot is handling,
-	 * or the bind(2) / connect(2) of a fake socket, from its enter
-	 * stage to its exit stage.  A real socket lives
+	 * The pending_* flags carry the socket(2) PRoot is handling
+	 * from its enter stage to its exit stage, netlink_scratch the
+	 * memory it reserved there in the tracee's stack for the
+	 * syscalls that connect a fake socket to PRoot (see
+	 * connect_fake_netlink_socket).  recv_fake_netlink tells the
+	 * exit stage of a recvfrom(2), recvmsg(2) or recvmmsg(2) that
+	 * the source of the messages has to look like the kernel's
+	 * (see syscall/socket.c).  A real socket lives
 	 * in the host's network namespace, where a tracee has no
 	 * CAP_NET_ADMIN, so the requests a fake_netns tracee sends to
 	 * configure "its" namespace over it come back as
@@ -151,7 +156,8 @@ typedef struct tracee {
 	struct netlink_fds *netlink_fds;
 	bool pending_fake_netlink_socket;
 	bool pending_real_netlink_socket;
-	bool pending_netlink_connect;
+	word_t netlink_scratch;
+	bool recv_fake_netlink;
 
 	/* The bind(2) of a socket whose host path is too long for
 	 * sun_path, from its enter stage to its exit stage, see

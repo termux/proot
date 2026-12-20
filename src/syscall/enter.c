@@ -67,6 +67,7 @@
 #include "syscall/syscall.h"
 #include "syscall/sysnum.h"
 #include "syscall/socket.h"
+#include "syscall/chain.h"
 #include "ptrace/ptrace.h"
 #include "ptrace/wait.h"
 #include "syscall/heap.h"
@@ -1052,7 +1053,9 @@ int apply_emulated_unshare(Tracee *tracee)
  * iproute2 RTM_GETLINK), so callers see a well-formed empty result
  * instead of a zero-byte recvmsg they treat as fatal.  Requests
  * written with write(2) & co. reach a socket of PRoot the substitute
- * is connected to, see connect_fake_netlink_socket().
+ * is connected to, see connect_fake_netlink_socket(), and the replies
+ * reach the receive queue of the substitute from there, see
+ * deliver_fake_netlink_reply().
  *
  * The substitution only happens when the host kernel actually
  * refuses AF_NETLINK (or refuses to carry the messages the tracee
@@ -1936,10 +1939,14 @@ reply:
 	sock->reply_len = off;
 }
 
+static bool deliver_fake_netlink_reply(NetlinkSocket *sock);
+
 /**
  * Read the first bytes of the request the tracee sends from @buf_addr
  * (@buf_len bytes), as far as the reply depends on them, and answer it,
- * see answer_fake_netlink_request().
+ * see answer_fake_netlink_request().  The reply reaches the receive
+ * queue of the substitute before the tracee's syscall returns, as the
+ * kernel answers rtnetlink requests, see deliver_fake_netlink_reply().
  */
 static void build_fake_netlink_reply(Tracee *tracee, NetlinkSocket *sock,
 				     word_t buf_addr, word_t buf_len)
@@ -1954,14 +1961,17 @@ static void build_fake_netlink_reply(Tracee *tracee, NetlinkSocket *sock,
 	}
 
 	answer_fake_netlink_request(sock, req, req_len);
+	(void) deliver_fake_netlink_reply(sock);
 }
 
 /**
  * Answer the requests the tracees wrote on the fake @sock with write(2)
  * & co., which went to its peer (see connect_fake_netlink_socket()).
- * Each answer replaces the reply pending, as for a request sent with
- * sendto(2), so the latest request is the one answered.  The kernel
- * would answer the datagrams shorter than a message with nothing.
+ * Each answer goes to the substitute before the next request is read,
+ * see deliver_fake_netlink_reply(); when it can't, it replaces the
+ * reply pending, as for a request sent with sendto(2), so the latest
+ * request is the one answered.  The kernel would answer the datagrams
+ * shorter than a message with nothing.
  */
 static void read_fake_netlink_requests(NetlinkSocket *sock)
 {
@@ -1969,10 +1979,17 @@ static void read_fake_netlink_requests(NetlinkSocket *sock)
 	ssize_t size;
 
 	while ((size = read_netlink_peer(sock, req, sizeof(req))) >= 0) {
-		if ((size_t) size >= sizeof(struct nlmsghdr))
+		if ((size_t) size >= sizeof(struct nlmsghdr)) {
 			answer_fake_netlink_request(sock, req, (size_t) size);
+			(void) deliver_fake_netlink_reply(sock);
+		}
 	}
 }
+
+/* Memory connect_fake_netlink_socket() needs in the stack of a tracee:
+ * two addresses, and the arguments of two socketcall(2).  */
+#define NETLINK_SCRATCH_ADDRESS ((sizeof(struct sockaddr_un) + 15) & ~(size_t) 15)
+#define NETLINK_SCRATCH_SIZE    (2 * NETLINK_SCRATCH_ADDRESS + 6 * sizeof(word_t))
 
 /**
  * Tell whether the socket(@domain, *@type, @protocol) @tracee is about
@@ -2001,102 +2018,122 @@ static bool substitute_netlink_socket(Tracee *tracee, word_t domain, word_t *typ
 	 * one.  */
 	*type = SOCK_DGRAM | (*type & (SOCK_CLOEXEC | SOCK_NONBLOCK));
 	tracee->pending_fake_netlink_socket = true;
+
+	/* The exit stage connects the new socket to PRoot with syscalls
+	 * of the tracee, whose arguments live in its memory.  The stack
+	 * pointer can be moved only now.  */
+	tracee->netlink_scratch = alloc_mem(tracee, NETLINK_SCRATCH_SIZE);
 	return true;
 }
 
 /**
- * Exit stage of the socket(2) of @tracee, which returned @result: see
- * substitute_netlink_socket().
- */
-void record_netlink_socket(Tracee *tracee, int result)
-{
-	if (   !tracee->pending_fake_netlink_socket
-	    && !tracee->pending_real_netlink_socket)
-		return;
-
-	if (   result >= 0
-	    && add_netlink_socket(tracee, result, tracee->pending_fake_netlink_socket) == NULL)
-		note(tracee, WARNING, INTERNAL, "can't track netlink socket %d", result);
-
-	tracee->pending_fake_netlink_socket = false;
-	tracee->pending_real_netlink_socket = false;
-}
-
-/**
- * Emulate bind(2) or connect(2) on the fake @sock of @tracee, its
- * descriptor @fd, made through socketcall(2) if @socketcall.  The
- * netlink address means nothing to its substitute, so the syscall can
- * just succeed, but what the tracee writes on the socket with write(2)
- * & co. -- requests that never go through sendto(2) / sendmsg(2), as
- * busybox sends them -- must reach PRoot.  The first of these syscalls
- * connects the substitute to a socket of PRoot instead, its peer: see
- * finish_fake_netlink_connect() for the exit stage.  Bubblewrap, glibc,
- * iproute2, busybox and Go bind their netlink sockets first thing.
+ * Connect the fake @sock the socket(2) of @tracee just made, its
+ * descriptor @fd, to PRoot, through socketcall(2) if @socketcall.  The
+ * syscalls are chained to the socket(2), whose result is what the
+ * tracee gets, and their arguments live in the memory
+ * substitute_netlink_socket() reserved:
+ *
+ * - bind(2) to the address of the substitute, which the peer connects
+ *   to in order to put the replies in its receive queue: poll(2),
+ *   epoll(7) and read(2) see them there, see
+ *   deliver_fake_netlink_reply();
+ *
+ * - connect(2) to the peer: what the tracee writes on the socket with
+ *   write(2) & co. -- requests that never go through sendto(2) /
+ *   sendmsg(2), as busybox sends them -- reaches PRoot.
+ *
+ * The netlink address the tracee binds or connects its socket to
+ * means nothing to the substitute, see case PR_bind.  When any of
+ * these steps fails, PRoot keeps the replies to itself and hands them
+ * over at each recvfrom(2) / recvmsg(2) instead, see
+ * emulate_fake_netlink_recvfrom().
  */
 static void connect_fake_netlink_socket(Tracee *tracee, NetlinkSocket *sock,
 					int fd, bool socketcall)
 {
+	const size_t w = sizeof_word(tracee);
+	const word_t own_address  = tracee->netlink_scratch;
+	const word_t peer_address = own_address + NETLINK_SCRATCH_ADDRESS;
+	const word_t bind_args    = own_address + 2 * NETLINK_SCRATCH_ADDRESS;
+	const word_t connect_args = bind_args + 3 * w;
 	struct sockaddr_un address;
 	socklen_t length;
-	word_t address_ptr;
-	int status = -1;
+	int status;
+	size_t i;
 
-	if (sock->peer >= 0 || open_netlink_peer(sock, &address, &length) < 0)
-		goto done;
+	if (own_address == 0 || open_netlink_peer(sock, &address, &length) < 0)
+		return;
 
-	address_ptr = alloc_mem(tracee, length);
-	if (address_ptr != 0 && write_data(tracee, address_ptr, &address, length) == 0) {
-		if (socketcall) {
-			word_t args[3] = { (word_t) fd, address_ptr, length };
+	status = write_data(tracee, own_address, &sock->address, sock->address_length);
+	if (status == 0)
+		status = write_data(tracee, peer_address, &address, length);
 
-			status = push_socketcall_args(tracee, args, 3);
-			if (status == 0)
-				poke_reg(tracee, SYSARG_1, SYS_CONNECT);
+	if (status == 0 && socketcall) {
+		const word_t args[6] = { (word_t) fd, own_address, sock->address_length,
+					 (word_t) fd, peer_address, length };
+
+		for (i = 0; i < 6 && status == 0; i++) {
+			poke_word(tracee, bind_args + i * w, args[i]);
+			status = -errno;
 		}
-		else {
-			poke_reg(tracee, SYSARG_2, address_ptr);
-			poke_reg(tracee, SYSARG_3, length);
-			set_sysnum(tracee, PR_connect);
-			status = 0;
-		}
+		errno = 0;
 	}
 
 	if (status == 0) {
-		tracee->pending_netlink_connect = true;
-		tracee->sysexit_pending = true;
-		tracee->restart_how = PTRACE_SYSCALL;
-		return;
+		status = socketcall
+			? register_chained_syscall(tracee, PR_socketcall, SYS_BIND,
+						   bind_args, 0, 0, 0, 0)
+			: register_chained_syscall(tracee, PR_bind, fd, own_address,
+						   sock->address_length, 0, 0, 0);
 	}
-	close_netlink_peer(sock);
 
-done:
-	poke_reg(tracee, SYSARG_RESULT, 0);
-	set_sysnum(tracee, PR_void);
+	if (status == 0) {
+		force_chain_final_result(tracee, (word_t) fd);
+
+		status = socketcall
+			? register_chained_syscall(tracee, PR_socketcall, SYS_CONNECT,
+						   connect_args, 0, 0, 0, 0)
+			: register_chained_syscall(tracee, PR_connect, fd, peer_address,
+						   length, 0, 0, 0);
+	}
+
+	if (status < 0) {
+		VERBOSE(tracee, 1, "netlink: can't connect the substitute socket to PRoot: %s",
+			strerror(-status));
+		close_netlink_peer(sock);
+	}
 }
 
 /**
- * Exit stage of the connect(2) connect_fake_netlink_socket() made of
- * the bind(2) or connect(2) of @tracee on its descriptor @fd.  Whatever
- * its result, the syscall of the tracee succeeds, as it would with a
- * netlink socket; only its writes don't reach PRoot when the connection
- * failed.
+ * Exit stage of the socket(2) of @tracee, made through socketcall(2)
+ * if @socketcall, which returned @result: see
+ * substitute_netlink_socket().
  */
-void finish_fake_netlink_connect(Tracee *tracee, int fd)
+void record_netlink_socket(Tracee *tracee, int result, bool socketcall)
 {
-	int result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
+	bool fake = tracee->pending_fake_netlink_socket;
 	NetlinkSocket *sock;
 
-	tracee->pending_netlink_connect = false;
+	if (!fake && !tracee->pending_real_netlink_socket)
+		return;
 
-	if (result < 0) {
-		VERBOSE(tracee, 1, "netlink: can't connect the substitute socket to PRoot: %s",
-			strerror(-result));
-		sock = netlink_socket(tracee, fd);
-		if (sock != NULL && sock->fake)
-			close_netlink_peer(sock);
+	tracee->pending_fake_netlink_socket = false;
+	tracee->pending_real_netlink_socket = false;
+
+	if (result < 0)
+		goto end;
+
+	sock = add_netlink_socket(tracee, result, fake);
+	if (sock == NULL) {
+		note(tracee, WARNING, INTERNAL, "can't track netlink socket %d", result);
+		goto end;
 	}
 
-	poke_reg(tracee, SYSARG_RESULT, 0);
+	if (fake)
+		connect_fake_netlink_socket(tracee, sock, result, socketcall);
+
+end:
+	tracee->netlink_scratch = 0;
 }
 
 /**
@@ -2158,6 +2195,68 @@ static void consume_fake_netlink_datagram(NetlinkSocket *sock,
 		sock->reply_len = 0;
 		sock->reply_off = 0;
 	}
+}
+
+/**
+ * Send the reply pending on the fake @sock to its substitute, one
+ * datagram at a time, if its peer could be connected to it (see
+ * link_netlink_peer()).  The reply is in the receive queue of the
+ * substitute then, as it would be in the one of a netlink socket:
+ * poll(2), select(2), epoll(7) see it -- event loops like tokio's
+ * wait for it there before any recvmsg(2) -- read(2), recvmmsg(2)
+ * and the other threads already blocked in recvmsg(2) get it, the
+ * kernel handles MSG_PEEK and MSG_TRUNC.
+ *
+ * What doesn't fit in the queue for now stays pending, and goes after
+ * the rest at the next recvfrom(2) / recvmsg(2); the queue isn't empty
+ * meanwhile, so the order holds.  This function returns whether the
+ * replies of @sock go through its substitute; otherwise PRoot keeps
+ * them and emulates the recvfrom(2) / recvmsg(2) that read them, see
+ * emulate_fake_netlink_recvfrom().
+ */
+static bool deliver_fake_netlink_reply(NetlinkSocket *sock)
+{
+	const uint8_t *reply = NULL;
+	size_t datagram;
+	int status;
+
+	if (!link_netlink_peer(sock))
+		return false;
+
+	while ((datagram = pending_fake_netlink_datagram(sock, &reply)) > 0) {
+		status = write_netlink_peer(sock, reply, datagram);
+		if (status == -EAGAIN || status == -EWOULDBLOCK)
+			break;
+
+		/* The substitute is gone, or can't get this datagram
+		 * at all: keep the reply, and the next ones, for the
+		 * emulation.  */
+		if (status < 0) {
+			sock->linked = NOT_LINKED;
+			return false;
+		}
+
+		consume_fake_netlink_datagram(sock, datagram);
+	}
+
+	return true;
+}
+
+/**
+ * Prepare the recvfrom(2), recvmsg(2) or recvmmsg(2) @tracee makes on
+ * the fake @sock: answer the requests written on it meanwhile, then
+ * send what wasn't to its substitute yet.  This function returns
+ * whether the kernel has to run the syscall on the substitute;
+ * otherwise PRoot has to emulate it from the reply pending.
+ */
+static bool prepare_fake_netlink_recv(Tracee *tracee, NetlinkSocket *sock)
+{
+	read_fake_netlink_requests(sock);
+
+	/* The source of what the kernel delivers there is the peer.  */
+	tracee->recv_fake_netlink = true;
+
+	return deliver_fake_netlink_reply(sock);
 }
 
 /**
@@ -2343,11 +2442,14 @@ void handle_netlink_reply_exit(Tracee *tracee, int fd, bool msghdr,
 /**
  * Answer the recvfrom(@buf, @len, @flags, @addr_ptr, @size_ptr) that
  * @tracee makes on the fake @sock, with the next datagram of the reply
- * pending on it, if any.  This function returns false when there's
- * none: then the call reaches the substitute socket, whose receive
- * queue is always empty, so the kernel blocks or reports EAGAIN just
- * like a netlink socket with nothing left to say.  Otherwise it puts
- * the result of the call in @result and returns true.
+ * pending on it, if any: the replies of the sockets PRoot can't send
+ * to their substitute (see deliver_fake_netlink_reply()) are handed
+ * over this way, once prepare_fake_netlink_recv() answered the
+ * requests written meanwhile.  This function returns false when
+ * there's none: then the call reaches the substitute socket, where
+ * nothing arrives, so the kernel blocks or reports EAGAIN just like a
+ * netlink socket with nothing left to say.  Otherwise it puts the
+ * result of the call in @result and returns true.
  */
 static bool emulate_fake_netlink_recvfrom(Tracee *tracee, NetlinkSocket *sock,
 					  word_t buf, word_t len, int flags,
@@ -2357,8 +2459,6 @@ static bool emulate_fake_netlink_recvfrom(Tracee *tracee, NetlinkSocket *sock,
 	const uint8_t *reply = NULL;
 	size_t datagram;
 	size_t copied = 0;
-
-	read_fake_netlink_requests(sock);
 
 	/* Rtnetlink never delivers a zero-length datagram, and
 	 * reporting one makes every caller that reads until
@@ -2406,8 +2506,6 @@ static bool emulate_fake_netlink_recvmsg(Tracee *tracee, NetlinkSocket *sock,
 	const uint8_t *reply = NULL;
 	size_t datagram;
 	size_t scattered = 0;
-
-	read_fake_netlink_requests(sock);
 
 	/* See emulate_fake_netlink_recvfrom(): an empty receive
 	 * queue is reported by the substitute socket itself, never
@@ -2787,11 +2885,16 @@ int translate_syscall_enter(Tracee *tracee)
 
 		/* If we already redirected this fd to AF_UNIX as part
 		 * of the AF_NETLINK emulation, the kernel would refuse
-		 * our sockaddr_nl.  */
+		 * our sockaddr_nl.  Its substitute is connected to PRoot
+		 * already (see connect_fake_netlink_socket), and a
+		 * netlink socket accepts any of these addresses: there's
+		 * nothing left to do but to succeed.  Bubblewrap, glibc,
+		 * iproute2, busybox and Go bind their netlink sockets
+		 * first thing.  */
 		sock = fake_netlink_socket(tracee, peek_reg(tracee, CURRENT, SYSARG_1));
 		if (sock != NULL) {
-			connect_fake_netlink_socket(tracee, sock,
-						    peek_reg(tracee, CURRENT, SYSARG_1), false);
+			poke_reg(tracee, SYSARG_RESULT, 0);
+			set_sysnum(tracee, PR_void);
 			status = 0;
 			break;
 		}
@@ -2993,7 +3096,9 @@ int translate_syscall_enter(Tracee *tracee)
 		NetlinkSocket *sock = get_netlink_socket(tracee, fd);
 		word_t result;
 
+		tracee->recv_fake_netlink = false;
 		if (   sock != NULL && sock->fake
+		    && !prepare_fake_netlink_recv(tracee, sock)
 		    && emulate_fake_netlink_recvfrom(tracee, sock,
 						     peek_reg(tracee, CURRENT, SYSARG_2),
 						     peek_reg(tracee, CURRENT, SYSARG_3),
@@ -3010,7 +3115,8 @@ int translate_syscall_enter(Tracee *tracee)
 		note_netns_netlink_reply(tracee, sock);
 
 		/* The exit stage detranslates the source of the
-		 * message, see translate_recvfrom_exit().  */
+		 * message, see translate_recvfrom_exit(), or makes it
+		 * the kernel's on a fake netlink socket.  */
 		if (prepare_recvfrom_exit(tracee, fd, peek_reg(tracee, CURRENT, SYSARG_5),
 					  peek_reg(tracee, CURRENT, SYSARG_6))) {
 			tracee->sysexit_pending = true;
@@ -3026,7 +3132,9 @@ int translate_syscall_enter(Tracee *tracee)
 		NetlinkSocket *sock = get_netlink_socket(tracee, fd);
 		word_t result;
 
+		tracee->recv_fake_netlink = false;
 		if (   sock != NULL && sock->fake
+		    && !prepare_fake_netlink_recv(tracee, sock)
 		    && emulate_fake_netlink_recvmsg(tracee, sock,
 						    peek_reg(tracee, CURRENT, SYSARG_2),
 						    (int) peek_reg(tracee, CURRENT, SYSARG_3),
@@ -3050,10 +3158,17 @@ int translate_syscall_enter(Tracee *tracee)
 	}
 
 	case PR_recvmmsg:
-	case PR_recvmmsg_time64:
-		/* See case PR_recvfrom.  */
-		if (prepare_recvmmsg_exit(tracee, (int) peek_reg(tracee, CURRENT, SYSARG_1),
-					  peek_reg(tracee, CURRENT, SYSARG_2),
+	case PR_recvmmsg_time64: {
+		int fd = peek_reg(tracee, CURRENT, SYSARG_1);
+		NetlinkSocket *sock = fake_netlink_socket(tracee, fd);
+
+		/* See case PR_recvfrom.  A fake socket whose replies
+		 * PRoot keeps has nothing for it.  */
+		tracee->recv_fake_netlink = false;
+		if (sock != NULL)
+			(void) prepare_fake_netlink_recv(tracee, sock);
+
+		if (prepare_recvmmsg_exit(tracee, fd, peek_reg(tracee, CURRENT, SYSARG_2),
 					  (unsigned int) peek_reg(tracee, CURRENT, SYSARG_3))) {
 			tracee->sysexit_pending = true;
 			tracee->restart_how = PTRACE_SYSCALL;
@@ -3061,6 +3176,7 @@ int translate_syscall_enter(Tracee *tracee)
 
 		status = 0;
 		break;
+	}
 
 	case PR_socketcall: {
 		word_t args_addr;
@@ -3096,7 +3212,8 @@ int translate_syscall_enter(Tracee *tracee)
 
 			sock = fake_netlink_socket(tracee, fd);
 			if (sock != NULL) {
-				connect_fake_netlink_socket(tracee, sock, fd, true);
+				poke_reg(tracee, SYSARG_RESULT, 0);
+				set_sysnum(tracee, PR_void);
 				status = 0;
 				break;
 			}
@@ -3112,9 +3229,16 @@ int translate_syscall_enter(Tracee *tracee)
 
 			status = 0;
 			TALLOC_FREE(tracee->recv_name_sizes);
-			if (peek_socketcall_args(tracee, args_addr, args, 3) == 0)
+			tracee->recv_fake_netlink = false;
+			if (peek_socketcall_args(tracee, args_addr, args, 3) == 0) {
+				NetlinkSocket *sock = fake_netlink_socket(tracee, (int) args[0]);
+
+				if (sock != NULL)
+					(void) prepare_fake_netlink_recv(tracee, sock);
+
 				(void) prepare_recvmmsg_exit(tracee, (int) args[0], args[1],
 							     (unsigned int) args[2]);
+			}
 			break;
 		}
 
@@ -3130,12 +3254,13 @@ int translate_syscall_enter(Tracee *tracee)
 
 			status = 0;
 			TALLOC_FREE(tracee->recv_name_sizes);
+			tracee->recv_fake_netlink = false;
 			if (peek_socketcall_args(tracee, args_addr, args,
 						 call == SYS_RECVMSG ? 3 : call == SYS_RECV ? 4 : 6) < 0)
 				break;
 
 			sock = get_netlink_socket(tracee, (int) args[0]);
-			if (sock == NULL || !sock->fake) {
+			if (sock == NULL || !sock->fake || prepare_fake_netlink_recv(tracee, sock)) {
 				note_netns_netlink_reply(tracee, sock);
 
 				/* See case PR_recvfrom.  */

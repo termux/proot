@@ -59,13 +59,15 @@ typedef struct netlink_socket {
 	uint32_t port_id;
 
 	/* What PRoot synthesised for the latest request sent on a fake
-	 * socket, waiting for the recvmsg / recvfrom that reads it.  It
-	 * belongs to the socket since sockets have receive queues of
-	 * their own: iproute2 walks a route dump on one of them while a
-	 * second answers the interface lookups it makes along the way.
-	 * The buffer is allocated on demand and handed back one
-	 * datagram at a time ("reply_off" is how far the tracees have
-	 * read), since that is how the kernel delivers a dump.  */
+	 * socket, waiting to be sent to its substitute (see
+	 * deliver_fake_netlink_reply in enter.c), or for the recvmsg /
+	 * recvfrom that reads it when it can't be.  It belongs to the
+	 * socket since sockets have receive queues of their own:
+	 * iproute2 walks a route dump on one of them while a second
+	 * answers the interface lookups it makes along the way.  The
+	 * buffer is allocated on demand and handed over one datagram at
+	 * a time ("reply_off" is how far it went), since that is how
+	 * the kernel delivers a dump.  */
 	uint8_t *reply;
 	size_t reply_len;
 	size_t reply_off;
@@ -75,6 +77,16 @@ typedef struct netlink_socket {
 	 * the requests of busybox, for instance -- arrives there, and
 	 * is read before any recvmsg / recvfrom is answered.  */
 	int peer;
+
+	/* Name the substitute is bound to, which the peer connects to
+	 * in order to put the replies in the receive queue of the
+	 * substitute (see deliver_fake_netlink_reply in enter.c).  It
+	 * is unpredictable, so no other process can take it first.
+	 * "linked" tells whether the peer is connected to it: unknown
+	 * until the first reply, then yes or no for good.  */
+	struct sockaddr_un address;
+	socklen_t address_length;
+	enum { LINK_UNKNOWN = 0, LINKED, NOT_LINKED } linked;
 
 	/* For a real socket: a request that reconfigures a network
 	 * namespace the sender only believes it owns went out on it,
@@ -99,5 +111,7 @@ extern int open_netlink_peer(NetlinkSocket *netlink, struct sockaddr_un *address
 			     socklen_t *length);
 extern void close_netlink_peer(NetlinkSocket *socket);
 extern ssize_t read_netlink_peer(NetlinkSocket *socket, void *buffer, size_t size);
+extern bool link_netlink_peer(NetlinkSocket *socket);
+extern int write_netlink_peer(NetlinkSocket *socket, const void *buffer, size_t size);
 
 #endif /* NETLINK_FDS_H */
