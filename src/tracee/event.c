@@ -330,6 +330,7 @@ static void check_architecture(Tracee *tracee)
 int event_loop()
 {
 	struct sigaction signal_action;
+	sigset_t handled_signals;
 	long status;
 	int signum;
 
@@ -346,6 +347,9 @@ int event_loop()
 	status = sigfillset(&signal_action.sa_mask);
 	if (status < 0)
 		note(NULL, WARNING, SYSTEM, "sigfillset()");
+
+	/* Signals PRoot has its own handler for, see below.  */
+	sigemptyset(&handled_signals);
 
 	/* Handle all signals.  */
 	for (signum = 0; signum < SIGRTMAX; signum++) {
@@ -388,6 +392,9 @@ int event_loop()
 		status = sigaction(signum, &signal_action, NULL);
 		if (status < 0 && errno != EINVAL)
 			note(NULL, WARNING, SYSTEM, "sigaction(%d)", signum);
+
+		if (status == 0 && signal_action.sa_sigaction != (void *)SIG_IGN)
+			sigaddset(&handled_signals, signum);
 	}
 
 	/* Shadow pipes must be released even when no tracee is running:
@@ -405,6 +412,22 @@ int event_loop()
 	status = sigaction(SIGALRM, &signal_action, NULL);
 	if (status < 0)
 		note(NULL, WARNING, SYSTEM, "sigaction(SIGALRM)");
+	sigaddset(&handled_signals, SIGALRM);
+
+	/* The signal mask survives execve(2), and the one PRoot was
+	 * started with may block some of the signals handled above.
+	 * That is the case when an Android app starts PRoot through
+	 * ProcessBuilder: its Java threads block SIGQUIT, SIGUSR1 and
+	 * SIGPIPE, so SIGQUIT wouldn't kill the tracees, it would stay
+	 * pending forever.  A launcher that blocks SIGALRM would also
+	 * silence the shadow pipe timer, leaving the writers it exists
+	 * for blocked.  Unblock these handlers -- a signal that is
+	 * already pending is delivered now -- for PRoot only: the
+	 * first tracee, forked before this point, keeps the mask it
+	 * inherited, like any program started from there.  */
+	status = sigprocmask(SIG_UNBLOCK, &handled_signals, NULL);
+	if (status < 0)
+		note(NULL, WARNING, SYSTEM, "sigprocmask()");
 
 	while (1) {
 		int tracee_status;
