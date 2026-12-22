@@ -722,6 +722,13 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 					assert(!seccomp_after_ptrace_enter);
 					tracee->seccomp_already_handled_enter = false;
 					tracee->restart_how = PTRACE_SYSCALL;
+
+					/* This is not the exit stage yet, as
+					 * assumed above.  Remember that it was
+					 * asked for: the events reported before
+					 * it, like the one of a fork, would
+					 * restart this tracee without it.  */
+					tracee->sysexit_pending = true;
 				}
 
 				/* This syscall has disabled seccomp.  */
