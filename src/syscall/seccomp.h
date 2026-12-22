@@ -41,7 +41,13 @@ typedef struct {
 
 #define FILTERED_SYSNUM_END { PR_void, 0 }
 
+/* Handle the exit stage of this syscall too.  */
 #define FILTER_SYSEXIT  0x1
+
+/* Only the calls selected by "args_filters", in seccomp.c, are needed.
+ * PRoot doesn't get the other ones, unless another list of filtered
+ * syscalls names this syscall without this flag.  */
+#define FILTER_BY_ARGS  0x2
 
 extern int enable_syscall_filtering(const Tracee *tracee);
 extern void remember_filtered_sysnums(const Tracee *tracee);

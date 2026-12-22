@@ -3893,6 +3893,9 @@ int translate_syscall_enter(Tracee *tracee)
 		break;
 
 	case PR_prctl:
+		/* The filter reports only the operations handled here and
+		 * by the extensions, see "args_filters".  */
+
 		/* Prevent tracees from setting dumpable flag.
 		 * (Otherwise it could break tracee memory access)  */
 		if (peek_reg(tracee, CURRENT, SYSARG_1) == PR_SET_DUMPABLE) {
@@ -3983,8 +3986,8 @@ int translate_syscall_enter(Tracee *tracee)
 		/* Only these requests need the exit stage: a rewritten
 		 * request gets its original value back there, and the
 		 * EACCES of FICLONE is remapped, see translate_syscall_exit().
-		 * Applications issue ioctl(2) all the time, isatty(3) for
-		 * one, hence the filter doesn't ask for it.  */
+		 * The filter reports only the requests handled here, see
+		 * "args_filters".  */
 		if (   cmd == _IOW(0x94, 9, int) /* FICLONE */
 		    || peek_reg(tracee, CURRENT, SYSARG_2) != cmd)
 			request_sysexit(tracee);
@@ -3997,8 +4000,8 @@ int translate_syscall_enter(Tracee *tracee)
 		Reg sysarg = (syscall_number == PR_prlimit64 ? SYSARG_2 : SYSARG_1);
 
 		/* Only a new stack limit needs the exit stage, see
-		 * translate_setrlimit_exit().  glibc's getrlimit(3) is
-		 * prlimit64(2) without a new limit.  */
+		 * translate_setrlimit_exit().  The filter reports only
+		 * these calls, see "args_filters".  */
 		if (   peek_reg(tracee, CURRENT, sysarg) == RLIMIT_STACK
 		    && peek_reg(tracee, CURRENT, sysarg + 1) != 0)
 			request_sysexit(tracee);

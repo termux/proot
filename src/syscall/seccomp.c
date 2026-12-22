@@ -38,6 +38,10 @@
 #include <stddef.h>        /* offsetof(3), */
 #include <stdint.h>        /* uint*_t, UINT*_MAX, */
 #include <assert.h>        /* assert(3), */
+#include <sys/ioctl.h>     /* _IOW, */
+#include <sys/resource.h>  /* RLIMIT_STACK, */
+#include <termios.h>       /* TC*, */
+#include <linux/sockios.h> /* SIOCGIFINDEX, */
 
 #include "syscall/seccomp.h"
 #include "tracee/tracee.h"
@@ -89,45 +93,200 @@ static int add_statements(struct sock_fprog *program, size_t nb_statements,
 	return 0;
 }
 
+#ifndef PR_GET_AUXV
+#define PR_GET_AUXV 0x41555856
+#endif
+
+/* The calls of a syscall PRoot and its extensions need, when this
+ * depends on its arguments.  These are numbered from 0.  */
+typedef struct {
+	Sysnum sysnum;
+
+	/* The argument @value_arg has one of these values.  Its upper
+	 * half is ignored, as the kernel does: these are all "int".  */
+	unsigned int value_arg;
+	size_t nb_values;
+	uint32_t values[8];
+
+	/* Besides, the argument @pointer_arg isn't NULL, unless it is
+	 * NO_POINTER.  */
+	int pointer_arg;
+} ArgsFilter;
+
+#define NO_POINTER -1
+
+/* Programs make these syscalls all the time in ways that don't matter
+ * to PRoot: isatty(3) is an ioctl(2), each thread that sets its name
+ * uses prctl(2), and glibc asks for the stack limit with prlimit64(2)
+ * when a program starts.
+ *
+ * Everything translate_syscall_enter(), translate_syscall_exit() and
+ * the extensions handle has to be listed here, for the syscalls that
+ * have the flag FILTER_BY_ARGS.  */
+static const ArgsFilter args_filters[] = {
+#ifdef __ANDROID__
+	{
+		.sysnum = PR_ioctl,
+		.value_arg = 1,
+		.nb_values = 7,
+		.values = {
+			SIOCGIFINDEX,
+			_IOW(0x94, 9, int), /* FICLONE */
+			TCSETS + 2, /* + TCSAFLUSH, see PR_ioctl in translate_syscall_enter() */
+			TCGETS2,
+			TCSETS2,
+			TCSETSW2,
+			TCSETSF2,
+		},
+		.pointer_arg = NO_POINTER,
+	},
+#endif
+	{
+		.sysnum = PR_prctl,
+		.value_arg = 0,
+		.nb_values = 6,
+		.values = {
+			PR_SET_DUMPABLE,
+			PR_SET_KEEPCAPS, /* fake_id0 */
+			PR_SET_SECCOMP,
+			PR_SET_NO_NEW_PRIVS,
+			PR_GET_NO_NEW_PRIVS,
+			PR_GET_AUXV,
+		},
+		.pointer_arg = NO_POINTER,
+	},
+	{
+		/* Only to set a limit.  */
+		.sysnum = PR_prlimit64,
+		.value_arg = 1,
+		.nb_values = 1,
+		.values = { RLIMIT_STACK },
+		.pointer_arg = 2,
+	},
+	{
+		.sysnum = PR_setrlimit,
+		.value_arg = 0,
+		.nb_values = 1,
+		.values = { RLIMIT_STACK },
+		.pointer_arg = 1,
+	},
+};
+
+/**
+ * Return the filter to apply to the arguments of the syscall
+ * @filtered_sysnum stands for, NULL if all its calls are needed.
+ */
+static const ArgsFilter *get_args_filter(const FilteredSysnum *filtered_sysnum)
+{
+	size_t i;
+
+	if ((filtered_sysnum->flags & FILTER_BY_ARGS) == 0)
+		return NULL;
+
+	for (i = 0; i < sizeof(args_filters) / sizeof(args_filters[0]); i++) {
+		if (args_filters[i].sysnum == filtered_sysnum->value)
+			return &args_filters[i];
+	}
+
+	return NULL;
+}
+
+/* Number of statements add_trace_syscall() needs.  */
+#define LENGTH_TRACE_SYSCALL 2
+#define LENGTH_CHECK_VALUES(nb_values) ((nb_values) + 2)
+#define LENGTH_CHECK_POINTER 5
+#define MAX_LENGTH_TRACE_SYSCALL (LENGTH_TRACE_SYSCALL + LENGTH_CHECK_POINTER	\
+	+ LENGTH_CHECK_VALUES(sizeof(args_filters[0].values) / sizeof(args_filters[0].values[0])))
+
+/**
+ * Return the number of statements add_trace_syscall() appends for a
+ * syscall with this @args_filter, if any.
+ */
+static size_t get_trace_syscall_length(const ArgsFilter *args_filter)
+{
+	if (args_filter == NULL)
+		return LENGTH_TRACE_SYSCALL;
+
+	return LENGTH_TRACE_SYSCALL + LENGTH_CHECK_VALUES(args_filter->nb_values)
+		+ (args_filter->pointer_arg != NO_POINTER ? LENGTH_CHECK_POINTER : 0);
+}
+
+/* Offset of the halves of an argument, they are 64-bit for all ABIs.  */
+#define ARG_OFFSET(arg) (offsetof(struct seccomp_data, args) + (arg) * sizeof(uint64_t))
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#    define LOW_HALF_OFFSET(arg)  (ARG_OFFSET(arg) + sizeof(uint32_t))
+#    define HIGH_HALF_OFFSET(arg) ARG_OFFSET(arg)
+#else
+#    define LOW_HALF_OFFSET(arg)  ARG_OFFSET(arg)
+#    define HIGH_HALF_OFFSET(arg) (ARG_OFFSET(arg) + sizeof(uint32_t))
+#endif
+
 /**
  * Append to @program->filter the statements required to notify PRoot
- * about the given @syscall made by a tracee, with the given @flag.
- * This function returns -errno if an error occurred, otherwise 0.
+ * about the given @syscall made by a tracee, with the given @flag.  If
+ * there is an @args_filter, the calls it doesn't select are allowed
+ * without notification.  This function returns -errno if an error
+ * occurred, otherwise 0.
  */
-static int add_trace_syscall(struct sock_fprog *program, word_t syscall, int flag)
+static int add_trace_syscall(struct sock_fprog *program, word_t syscall, int flag,
+			const ArgsFilter *args_filter)
 {
-	int status;
+	struct sock_filter statements[MAX_LENGTH_TRACE_SYSCALL];
+	const size_t length = get_trace_syscall_length(args_filter);
+	size_t n = 0;
+	size_t i;
 
-	/* Sanity check.  */
-	if (syscall > UINT32_MAX)
+	/* Sanity checks.  */
+	if (syscall > UINT32_MAX || length > MAX_LENGTH_TRACE_SYSCALL)
 		return -ERANGE;
 
-	#define LENGTH_TRACE_SYSCALL 2
-	struct sock_filter statements[LENGTH_TRACE_SYSCALL] = {
-		/* Compare the accumulator with the expected syscall:
-		 * skip the next statement if not equal.  */
-		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, syscall, 0, 1),
+	#define ADD(...) statements[n++] = (struct sock_filter) __VA_ARGS__
 
-		/* Notify the tracer.  */
-		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE + flag)
-	};
+	/* Compare the accumulator with the expected syscall: skip all
+	 * the following statements if not equal.  */
+	ADD(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, syscall, 0, length - 1));
 
-	DEBUG_FILTER("FILTER:     trace if syscall == %ld\n", syscall);
+	if (args_filter != NULL) {
+		/* Skip the "allow" below if the argument has one of
+		 * the expected values.  */
+		ADD(BPF_STMT(BPF_LD + BPF_W + BPF_ABS, LOW_HALF_OFFSET(args_filter->value_arg)));
+		for (i = 0; i < args_filter->nb_values; i++)
+			ADD(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, args_filter->values[i],
+					args_filter->nb_values - i, 0));
+		ADD(BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW));
 
-	status = add_statements(program, LENGTH_TRACE_SYSCALL, statements);
-	if (status < 0)
-		return status;
+		/* Skip the "allow" below if a half of the pointer
+		 * isn't null.  */
+		if (args_filter->pointer_arg != NO_POINTER) {
+			ADD(BPF_STMT(BPF_LD + BPF_W + BPF_ABS, LOW_HALF_OFFSET(args_filter->pointer_arg)));
+			ADD(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 0, 0, 3));
+			ADD(BPF_STMT(BPF_LD + BPF_W + BPF_ABS, HIGH_HALF_OFFSET(args_filter->pointer_arg)));
+			ADD(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 0, 0, 1));
+			ADD(BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW));
+		}
+	}
 
-	return 0;
+	/* Notify the tracer.  */
+	ADD(BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE + flag));
+
+	#undef ADD
+
+	assert(n == length);
+
+	DEBUG_FILTER("FILTER:     trace if syscall == %ld%s\n", syscall,
+		args_filter != NULL ? ", for some arguments" : "");
+
+	return add_statements(program, length, statements);
 }
 
 /**
  * Append to @program->filter the statements that allow anything (if
- * unfiltered).  Note that @nb_traced_syscalls is used to make a
- * sanity check.  This function returns -errno if an error occurred,
- * otherwise 0.
+ * unfiltered).  Note that @trace_length, the number of statements added
+ * by add_trace_syscall() in this section, is used to make a sanity
+ * check.  This function returns -errno if an error occurred, otherwise
+ * 0.
  */
-static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscalls)
+static int end_arch_section(struct sock_fprog *program, size_t trace_length)
 {
 	int status;
 
@@ -144,7 +303,7 @@ static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscall
 
 	/* Sanity check, see start_arch_section().  */
 	if (   talloc_array_length(program->filter) - program->len
-	    != LENGTH_END_SECTION + nb_traced_syscalls * LENGTH_TRACE_SYSCALL)
+	    != LENGTH_END_SECTION + trace_length)
 		return -ERANGE;
 
 	return 0;
@@ -152,16 +311,15 @@ static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscall
 
 /**
  * Append to @program->filter the statements that check the current
- * @architecture.  Note that @nb_traced_syscalls is used to make a
- * sanity check.  This function returns -errno if an error occurred,
- * otherwise 0.
+ * @architecture.  @trace_length is the number of statements
+ * add_trace_syscall() is going to add in this section.  This function
+ * returns -errno if an error occurred, otherwise 0.
  */
-static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t nb_traced_syscalls)
+static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t trace_length)
 {
 	const size_t arch_offset    = offsetof(struct seccomp_data, arch);
 	const size_t syscall_offset = offsetof(struct seccomp_data, nr);
-	const size_t section_length = LENGTH_END_SECTION +
-					nb_traced_syscalls * LENGTH_TRACE_SYSCALL;
+	const size_t section_length = LENGTH_END_SECTION + trace_length;
 	int status;
 
 	/* Sanity checks.  */
@@ -191,7 +349,7 @@ static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t 
 	};
 
 	DEBUG_FILTER("FILTER: if arch == %ld, up to %zdth statement\n",
-		arch, nb_traced_syscalls);
+		arch, trace_length);
 
 	status = add_statements(program, LENGTH_START_SECTION, statements);
 	if (status < 0)
@@ -244,7 +402,7 @@ static void free_program_filter(struct sock_fprog *program)
  *
  *     for each handled architectures
  *         for each filtered syscall
- *             trace
+ *             trace, or allow if its arguments don't matter
  *         allow
  *     kill
  *
@@ -256,7 +414,7 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
 	size_t nb_archs = sizeof(seccomp_archs) / sizeof(SeccompArch);
 
 	struct sock_fprog program = { .len = 0, .filter = NULL };
-	size_t nb_traced_syscalls;
+	size_t trace_length;
 	size_t i, j, k;
 	int status;
 
@@ -268,19 +426,20 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
 	for (i = 0; i < nb_archs; i++) {
 		word_t syscall;
 
-		nb_traced_syscalls = 0;
+		trace_length = 0;
 
-		/* Pre-compute the number of traced syscalls for this architecture.  */
+		/* Pre-compute the number of statements needed to trace
+		 * the syscalls for this architecture.  */
 		for (j = 0; j < seccomp_archs[i].nb_abis; j++) {
 			for (k = 0; sysnums[k].value != PR_void; k++) {
 				syscall = detranslate_sysnum(seccomp_archs[i].abis[j], sysnums[k].value);
 				if (syscall != SYSCALL_AVOIDER)
-					nb_traced_syscalls++;
+					trace_length += get_trace_syscall_length(get_args_filter(&sysnums[k]));
 			}
 		}
 
 		/* Filter: if handled architecture */
-		status = start_arch_section(&program, seccomp_archs[i].value, nb_traced_syscalls);
+		status = start_arch_section(&program, seccomp_archs[i].value, trace_length);
 		if (status < 0)
 			goto end;
 
@@ -292,14 +451,16 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
 					continue;
 
 				/* Filter: trace if handled syscall */
-				status = add_trace_syscall(&program, syscall, sysnums[k].flags);
+				status = add_trace_syscall(&program, syscall,
+							sysnums[k].flags & ~FILTER_BY_ARGS,
+							get_args_filter(&sysnums[k]));
 				if (status < 0)
 					goto end;
 			}
 		}
 
 		/* Filter: allow untraced syscalls for this architecture */
-		status = end_arch_section(&program, nb_traced_syscalls);
+		status = end_arch_section(&program, trace_length);
 		if (status < 0)
 			goto end;
 	}
@@ -372,7 +533,7 @@ static FilteredSysnum proot_sysnums[] = {
 	{ PR_getxattr,		0 },
 	{ PR_inotify_add_watch,	0 },
 #ifdef __ANDROID__
-	{ PR_ioctl,		0 },
+	{ PR_ioctl,		FILTER_BY_ARGS },
 #endif
 	{ PR_lchown,		0 },
 	{ PR_lchown32,		0 },
@@ -407,8 +568,8 @@ static FilteredSysnum proot_sysnums[] = {
 	{ PR_pipe,		FILTER_SYSEXIT },
 	{ PR_pipe2,		FILTER_SYSEXIT },
 	{ PR_pivot_root,	FILTER_SYSEXIT },
-	{ PR_prctl, 		0 },
-	{ PR_prlimit64,		0 },
+	{ PR_prctl, 		FILTER_BY_ARGS },
+	{ PR_prlimit64,		FILTER_BY_ARGS },
 	{ PR_ptrace,		FILTER_SYSEXIT },
 	{ PR_readlink,		FILTER_SYSEXIT },
 	{ PR_readlinkat,	FILTER_SYSEXIT },
@@ -417,7 +578,7 @@ static FilteredSysnum proot_sysnums[] = {
 	{ PR_renameat,		FILTER_SYSEXIT },
 	{ PR_renameat2,		FILTER_SYSEXIT },
 	{ PR_rmdir,		0 },
-	{ PR_setrlimit,		0 },
+	{ PR_setrlimit,		FILTER_BY_ARGS },
 	{ PR_setxattr,		0 },
 	{ PR_socketcall,	FILTER_SYSEXIT },
 	{ PR_stat,		0 },
@@ -487,10 +648,16 @@ static int merge_filtered_sysnums(TALLOC_CTX *context, FilteredSysnum **sysnums,
 			/* The last item is the terminator.  */
 			(*sysnums)[j + 1].value = PR_void;
 		}
-		else
+		else {
 			/* The sysnum is already filtered, merge the
-			 * flags.  */
+			 * flags: FILTER_BY_ARGS drops calls, so all the
+			 * lists have to agree on it.  */
+			word_t by_args = (*sysnums)[j].flags & new_sysnums[i].flags & FILTER_BY_ARGS;
+
 			(*sysnums)[j].flags |= new_sysnums[i].flags;
+			(*sysnums)[j].flags &= ~FILTER_BY_ARGS;
+			(*sysnums)[j].flags |= by_args;
+		}
 	}
 
 	return 0;
@@ -582,7 +749,7 @@ int filtered_sysnum_flags(Sysnum sysnum)
 	if ((unsigned int) sysnum >= PR_NB_SYSNUM)
 		return 0;
 
-	return filtered_flags[sysnum];
+	return filtered_flags[sysnum] & ~FILTER_BY_ARGS;
 }
 
 #else
