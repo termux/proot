@@ -49,6 +49,7 @@
 #include <sys/resource.h> /* RLIMIT_STACK, */
 #include <sys/time.h>    /* struct timeval, for SO_RCVTIMEO */
 #include "syscall/netlink_fds.h"
+#include "syscall/pipe_shadow.h"
 
 /* ABI-stable rtnetlink constants we synthesise for the loopback reply.
  * Defined locally so we needn't pull in <linux/if.h> / <linux/if_arp.h>,
@@ -4050,6 +4051,32 @@ int translate_syscall_enter(Tracee *tracee)
 			}
 			break;
 		}
+	case PR_splice: {
+		int in_fd  = (int) peek_reg(tracee, CURRENT, SYSARG_1);
+		int out_fd = (int) peek_reg(tracee, CURRENT, SYSARG_3);
+
+		/* See pipe_shadow.c, and "args_filters" for the calls
+		 * the filter doesn't report.  */
+		shadow_pipe_spliced(tracee->pid, in_fd, out_fd);
+		shadow_pipe_spliced(tracee->pid, out_fd, in_fd);
+
+		status = 0;
+		break;
+	}
+
+	case PR_sendfile:
+	case PR_sendfile64: {
+		int out_fd = (int) peek_reg(tracee, CURRENT, SYSARG_1);
+		int in_fd  = (int) peek_reg(tracee, CURRENT, SYSARG_2);
+
+		/* Likewise, but the kernel refuses to read from a pipe
+		 * here: the caller then falls back to read(2).  */
+		shadow_pipe_spliced(tracee->pid, out_fd, in_fd);
+
+		status = 0;
+		break;
+	}
+
 	case PR_close: {
 		int closed_fd = (int) peek_reg(tracee, CURRENT, SYSARG_1);
 

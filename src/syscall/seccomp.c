@@ -103,7 +103,9 @@ typedef struct {
 	Sysnum sysnum;
 
 	/* The argument @value_arg has one of these values.  Its upper
-	 * half is ignored, as the kernel does: these are all "int".  */
+	 * half is ignored, as the kernel does for an "int".  With a
+	 * pointer, 0 also selects the few ones whose lower half is
+	 * null, so this must be harmless.  */
 	unsigned int value_arg;
 	size_t nb_values;
 	uint32_t values[8];
@@ -117,8 +119,8 @@ typedef struct {
 
 /* Programs make these syscalls all the time in ways that don't matter
  * to PRoot: isatty(3) is an ioctl(2), each thread that sets its name
- * uses prctl(2), and glibc asks for the stack limit with prlimit64(2)
- * when a program starts.
+ * uses prctl(2), glibc asks for the stack limit with prlimit64(2) when
+ * a program starts, and servers send files with sendfile(2).
  *
  * Everything translate_syscall_enter(), translate_syscall_exit() and
  * the extensions handle has to be listed here, for the syscalls that
@@ -169,6 +171,30 @@ static const ArgsFilter args_filters[] = {
 		.nb_values = 1,
 		.values = { RLIMIT_STACK },
 		.pointer_arg = 1,
+	},
+	/* Only without an offset for the input: the kernel accepts one
+	 * for files that can be read at any position, it doesn't have
+	 * to wait for these.  See shadow_pipe_spliced().  */
+	{
+		.sysnum = PR_sendfile,
+		.value_arg = 2,
+		.nb_values = 1,
+		.values = { 0 },
+		.pointer_arg = NO_POINTER,
+	},
+	{
+		.sysnum = PR_sendfile64,
+		.value_arg = 2,
+		.nb_values = 1,
+		.values = { 0 },
+		.pointer_arg = NO_POINTER,
+	},
+	{
+		.sysnum = PR_splice,
+		.value_arg = 1,
+		.nb_values = 1,
+		.values = { 0 },
+		.pointer_arg = NO_POINTER,
 	},
 };
 
@@ -578,9 +604,12 @@ static FilteredSysnum proot_sysnums[] = {
 	{ PR_renameat,		FILTER_SYSEXIT },
 	{ PR_renameat2,		FILTER_SYSEXIT },
 	{ PR_rmdir,		0 },
+	{ PR_sendfile,		FILTER_BY_ARGS },
+	{ PR_sendfile64,	FILTER_BY_ARGS },
 	{ PR_setrlimit,		FILTER_BY_ARGS },
 	{ PR_setxattr,		0 },
 	{ PR_socketcall,	FILTER_SYSEXIT },
+	{ PR_splice,		FILTER_BY_ARGS },
 	{ PR_stat,		0 },
 	{ PR_stat64,		0 },
 	{ PR_statfs,		FILTER_SYSEXIT },

@@ -40,6 +40,15 @@
 void shadow_new_pipe(pid_t tracee_pid, int read_fd);
 
 /**
+ * Release the shadow of the pipe that @pipe_fd of @tracee_pid refers
+ * to, if there is one, unless the file @other_fd refers to is always
+ * ready.  To be called before the kernel moves data between the two on
+ * behalf of this tracee: it may wait for @other_fd with the lock of the
+ * pipe held, and PRoot can neither check nor close a shadow meanwhile.
+ */
+void shadow_pipe_spliced(pid_t tracee_pid, int pipe_fd, int other_fd);
+
+/**
  * Close any shadow fd that has become useless — no writer is left
  * (POLLHUP), the pipe is too full for a writer to make progress, or
  * the race it was opened for is long over.  Call this once per

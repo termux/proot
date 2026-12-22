@@ -115,6 +115,10 @@ check-test-2d84c6b1.c: test-2d84c6b1
 	$(call check_c,$<,$(PROOT) ./$<)
 	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
 
+check-test-d7c3a91e.c: test-d7c3a91e
+	$(call check_c,$<,$(PROOT) ./$<)
+	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
+
 # If PRoot fails to deliver signals, it may not even end this test.
 check-test-e5b91f38.c: test-e5b91f38
 	$(call check_c,$<,timeout -s KILL 60 $(PROOT) ./$<)
@@ -290,6 +294,9 @@ test-7e1d4c2a: test-7e1d4c2a.c
 	$(Q)$(CC) $< -pthread -o $@ $(silently) || true
 
 test-2d84c6b1: test-2d84c6b1.c
+	$(Q)$(CC) $< -o $@ $(silently) || true
+
+test-d7c3a91e: test-d7c3a91e.c
 	$(Q)$(CC) $< -o $@ $(silently) || true
 
 test-4c9e2b17: test-4c9e2b17.c
