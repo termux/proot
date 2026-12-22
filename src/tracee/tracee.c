@@ -775,7 +775,10 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 
 	child->verbose = parent->verbose;
 	child->seccomp = parent->seccomp;
-	child->sysexit_pending = parent->sysexit_pending;
+	/* "sysexit_pending" isn't inherited: it is about the exit of the
+	 * syscall that created this child, which only the parent has yet
+	 * to reach.  The child runs in user-space from its first stop on,
+	 * so its next stop is due to its next filtered syscall.  */
 	child->execfn_addr = parent->execfn_addr;
 	child->auxv_fd = parent->auxv_fd;
 	child->no_new_privs = parent->no_new_privs;
@@ -988,6 +991,12 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 
 		/* This SIGSTOP was its first stop.  */
 		restore_child_regs_after_seccomp(child);
+
+		/* How to restart it was decided at that time, before
+		 * PRoot knew that this tracee is subject to its seccomp
+		 * filter (see handle_tracee_event()).  */
+		if (child->seccomp == ENABLED && child->as_ptracee.ptracer == NULL)
+			child->restart_how = PTRACE_CONT;
 
 		/* Notify its ptracer if it is ready to be traced.  */
 		if (child->as_ptracee.ptracer != NULL) {
