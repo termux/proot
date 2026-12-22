@@ -58,6 +58,12 @@
  * readers hold their own.  The only risk of dropping one too early is
  * losing the race again, hence the checks below rather than a plain
  * timeout.
+ *
+ * Probing a shadow, and closing it, takes the lock of the pipe.  The
+ * kernel holds this lock while splice(2) waits for data from a
+ * terminal, as cat(1) of coreutils 9.12 does: proot, then every tracee,
+ * would be stuck until something is typed.  So the shadow of a pipe is
+ * released before a tracee splices into or out of it.
  */
 
 #include <stdio.h>    /* snprintf */
@@ -70,6 +76,7 @@
 #include <limits.h>   /* PIPE_BUF */
 #include <time.h>     /* clock_gettime(2), CLOCK_MONOTONIC */
 #include <sys/ioctl.h> /* ioctl(2), FIONREAD */
+#include <sys/stat.h>  /* stat(2), fstat(2), S_ISFIFO */
 #include <sys/time.h>  /* setitimer(2), ITIMER_REAL */
 #include <sys/types.h>
 
@@ -216,6 +223,28 @@ void shadow_new_pipe(pid_t tracee_pid, int read_fd)
 	if (clock_gettime(CLOCK_MONOTONIC, &shadows[i].birth) < 0)
 		bzero(&shadows[i].birth, sizeof(shadows[i].birth));
 	shadows_held++;
+}
+
+void shadow_pipe_release(pid_t tracee_pid, int fd)
+{
+	char path[64];
+	struct stat pipe;
+	struct stat shadow;
+	int i;
+
+	if (shadows_held == 0)
+		return;
+
+	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee_pid, fd);
+	if (stat(path, &pipe) < 0 || !S_ISFIFO(pipe.st_mode))
+		return;
+
+	for (i = 0; i < MAX_SHADOW_PIPES; i++) {
+		if (shadows[i].fd < 0 || fstat(shadows[i].fd, &shadow) < 0)
+			continue;
+		if (shadow.st_dev == pipe.st_dev && shadow.st_ino == pipe.st_ino)
+			release_shadow(i);
+	}
 }
 
 void shadow_pipes_reap(void)

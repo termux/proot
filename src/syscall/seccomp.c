@@ -581,6 +581,7 @@ static FilteredSysnum proot_sysnums[] = {
 	{ PR_setrlimit,		FILTER_BY_ARGS },
 	{ PR_setxattr,		0 },
 	{ PR_socketcall,	FILTER_SYSEXIT },
+	{ PR_splice,		0 },
 	{ PR_stat,		0 },
 	{ PR_stat64,		0 },
 	{ PR_statfs,		FILTER_SYSEXIT },

@@ -49,6 +49,7 @@
 #include <sys/resource.h> /* RLIMIT_STACK, */
 #include <sys/time.h>    /* struct timeval, for SO_RCVTIMEO */
 #include "syscall/netlink_fds.h"
+#include "syscall/pipe_shadow.h"
 
 /* ABI-stable rtnetlink constants we synthesise for the loopback reply.
  * Defined locally so we needn't pull in <linux/if.h> / <linux/if_arp.h>,
@@ -4050,6 +4051,13 @@ int translate_syscall_enter(Tracee *tracee)
 			}
 			break;
 		}
+	case PR_splice:
+		/* See pipe_shadow.c.  */
+		shadow_pipe_release(tracee->pid, (int) peek_reg(tracee, CURRENT, SYSARG_1));
+		shadow_pipe_release(tracee->pid, (int) peek_reg(tracee, CURRENT, SYSARG_3));
+		status = 0;
+		break;
+
 	case PR_close: {
 		int closed_fd = (int) peek_reg(tracee, CURRENT, SYSARG_1);
 

@@ -40,6 +40,14 @@
 void shadow_new_pipe(pid_t tracee_pid, int read_fd);
 
 /**
+ * Close the shadow of the pipe @fd of @tracee_pid refers to, if any.
+ * Must be called before this tracee enters splice(2): the kernel holds
+ * the lock of the pipe while splice(2) waits for a terminal, and
+ * probing or closing a shadow then blocks proot, hence every tracee.
+ */
+void shadow_pipe_release(pid_t tracee_pid, int fd);
+
+/**
  * Close any shadow fd that has become useless — no writer is left
  * (POLLHUP), the pipe is too full for a writer to make progress, or
  * the race it was opened for is long over.  Call this once per
