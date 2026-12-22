@@ -98,7 +98,9 @@ for BINARY in ${BINARIES}; do
     done
 done
 
-# Wait for the server that prints "ready" in the file $1.
+# Wait for the server that prints "ready" in the file $1.  Remove this
+# file once the server is done: the shell empties it in the background,
+# so the next call could see the "ready" of the previous server.
 wait_ready() {
     I=0
     while [ ${I} -lt 100 ]; do
@@ -123,6 +125,7 @@ for NAME in guest ${RENAMED}; do
     env PROOT_TMP_DIR="${DIR}" ${PROOT} -b "${HOST}:${GUEST}" \
         "${DIR}/unix_socket_paths" client "${GUEST}" ${NAME}
     wait ${SERVER}
+    rm "${DIR}/server"
 done
 
 # The host reaches a socket bound in a session.
@@ -132,6 +135,7 @@ SERVER=$!
 wait_ready "${DIR}/server"
 "${DIR}/unix_socket_paths" client "${HOST}" guest-host
 wait ${SERVER}
+rm "${DIR}/server"
 
 # A session reaches a socket the host bound.
 "${DIR}/unix_socket_paths" serve "${HOST}" host-guest > "${DIR}/server" &
@@ -140,6 +144,7 @@ wait_ready "${DIR}/server"
 env PROOT_TMP_DIR="${DIR}" ${PROOT} -b "${HOST}:${GUEST}" \
     "${DIR}/unix_socket_paths" client "${GUEST}" host-guest
 wait ${SERVER}
+rm "${DIR}/server"
 
 # The address of a client the host bound where the guest can't go,
 # out of its rootfs, is left as is: accept(2) failed with EPERM, though
@@ -158,7 +163,7 @@ if gcc -static "${SCRIPT_DIR}/unix_socket_paths.c" -o "${DIR}/root/unix_socket_p
         "${DIR}/unix_socket_paths" $(echo ${SERVE} | sed s/serve/client/) "${HOST}" outside "${OUTSIDE}/${SERVE}"
         wait ${SERVER}
         grep -q ": ${OUTSIDE}/${SERVE}\$" "${DIR}/server"
-        rm "${HOST}/outside"
+        rm "${HOST}/outside" "${DIR}/server"
     done
 fi
 
