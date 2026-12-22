@@ -4,17 +4,23 @@
  * for what its options change.  Exit with 1 if a register isn't
  * preserved.
  *
+ * With the argument "metadata", make the syscalls that PRoot handles
+ * like this only if some options are used, --root-id for instance.
+ *
  * The current directory has to be empty and writable.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
@@ -80,6 +86,9 @@ static void show(const char *what, long result)
 #define CALL(what, number, a, b, c, d) \
 	show(what, call(what, number, (long) (a), (long) (b), (long) (c), (long) (d)))
 
+/* From <linux/ashmem.h>, which exists on Android only.  */
+#define MY_ASHMEM_SET_SIZE _IOW(0x77, 3, size_t)
+
 /* Not mapped, in all address spaces.  */
 #define BAD_POINTER ((char *) 16)
 
@@ -120,6 +129,241 @@ static void working_directory(void)
 	CALL("chdir, read-only path", SYS_chdir, read_only, 0, 0, 0);
 }
 
+/* The kernel fills in this structure.  */
+typedef struct stat64 Stat;
+
+#if defined(SYS_fstat64)
+#    define NR_stat    SYS_stat64
+#    define NR_lstat   SYS_lstat64
+#    define NR_fstat   SYS_fstat64
+#    define NR_fstatat SYS_fstatat64
+#else
+#    ifdef SYS_stat
+#        define NR_stat  SYS_stat
+#        define NR_lstat SYS_lstat
+#    endif
+#    define NR_fstat   SYS_fstat
+#    define NR_fstatat SYS_newfstatat
+#endif
+
+/* Print what doesn't change from one run to another.  */
+static void show_stat(const char *what, long result, const Stat *stats)
+{
+	show(what, result);
+	if (result != 0)
+		return;
+
+	printf("  %o, links %ld, owner %ld:%ld, device %lx",
+		(unsigned int) stats->st_mode, (long) stats->st_nlink,
+		(long) stats->st_uid, (long) stats->st_gid, (long) stats->st_rdev);
+	if (!S_ISDIR(stats->st_mode))
+		printf(", size %ld", (long) stats->st_size);
+	if (S_ISREG(stats->st_mode) && stats->st_size > 0 && stats->st_size < 10)
+		printf(", accessed %ld.%09ld, modified %ld.%09ld",
+			(long) stats->st_atim.tv_sec, (long) stats->st_atim.tv_nsec,
+			(long) stats->st_mtim.tv_sec, (long) stats->st_mtim.tv_nsec);
+	printf("\n");
+}
+
+static Stat stats;
+
+static void check_stat(const char *what, const char *path)
+{
+	memset(&stats, 0, sizeof(stats));
+#ifdef NR_stat
+	show_stat(what, call(what, NR_stat, (long) path, (long) &stats, 0, 0), &stats);
+#else
+	show_stat(what, call(what, NR_fstatat, AT_FDCWD, (long) path, (long) &stats, 0), &stats);
+#endif
+}
+
+static void check_lstat(const char *what, const char *path)
+{
+	memset(&stats, 0, sizeof(stats));
+#ifdef NR_lstat
+	show_stat(what, call(what, NR_lstat, (long) path, (long) &stats, 0, 0), &stats);
+#else
+	show_stat(what, call(what, NR_fstatat, AT_FDCWD, (long) path, (long) &stats,
+				AT_SYMLINK_NOFOLLOW), &stats);
+#endif
+}
+
+static void check_fstat(const char *what, int fd)
+{
+	memset(&stats, 0, sizeof(stats));
+	show_stat(what, call(what, NR_fstat, fd, (long) &stats, 0, 0), &stats);
+}
+
+static void check_fstatat(const char *what, int fd, const char *path, int flags)
+{
+	memset(&stats, 0, sizeof(stats));
+	show_stat(what, call(what, NR_fstatat, fd, (long) path, (long) &stats, flags), &stats);
+}
+
+static void make_file(const char *path, const char *content, mode_t mode)
+{
+	const struct timespec times[2] = { { 1111111111, 111111111 }, { 1222222222, 222222222 } };
+	int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+
+	if (write(fd, content, strlen(content)) < 0)
+		perror(path);
+	fchmod(fd, mode);
+	futimens(fd, times);
+	close(fd);
+}
+
+static int thread_fd;
+static volatile int thread_done;
+
+/* This thread doesn't share the descriptors of its process: the same
+ * number refers to another file.  */
+static int thread_with_descriptors(void *arg)
+{
+	(void) arg;
+
+	close(thread_fd);
+	if (open("tree", O_RDONLY | O_DIRECTORY) == thread_fd)
+		check_fstat("fstat, thread", thread_fd);
+	thread_done = 1;
+	syscall(SYS_exit, 0);
+	return 0;
+}
+
+static void metadata(void)
+{
+	static char stack[65536] __attribute__((aligned(16)));
+	char path[PATH_MAX + 10];
+	char *read_only;
+	int fd, dir, fds[2], i;
+
+	make_file("regular", "12345", 0640);
+	mkdir("tree", 0755);
+	make_file("tree/inner", "123", 0604);
+	mkdir("closed", 0755);
+	make_file("closed/inner", "1234567", 0600);
+	chmod("closed", 0);
+	show("symlink", symlink("regular", "link"));
+	show("symlink", symlink("missing", "dangling"));
+	show("symlink", symlink("loop", "loop"));
+	show("symlink", symlink("tree", "treelink"));
+
+	/* Applications can't do that on Android, unless PRoot emulates
+	 * it with --link2symlink.  */
+	show("link", link("regular", "hard") < 0 ? -1 : 0);
+
+	check_stat("stat, file", "regular");
+	check_stat("stat, hard link", "hard");
+	check_stat("stat, link", "link");
+	check_stat("stat, directory", "tree");
+	check_stat("stat, directory/", "tree/");
+	check_stat("stat, link/", "treelink/");
+	check_stat("stat, link/..", "treelink/../regular");
+	check_stat("stat, in a directory", "tree/inner");
+	check_stat("stat, in a closed directory", "closed/inner");
+	check_stat("stat, closed directory", "closed");
+	check_stat("stat, dangling", "dangling");
+	check_stat("stat, loop", "loop");
+	check_stat("stat, no file", "missing");
+	check_stat("stat, no file/", "missing/inner");
+	check_stat("stat, file/", "regular/");
+	check_stat("stat, file/file", "regular/inner");
+	check_stat("stat, empty path", "");
+	check_stat("stat, bad path", BAD_POINTER);
+	check_stat("stat, device", "/dev/null");
+	check_stat("stat, /proc", "/proc/self/comm");
+
+	memset(path, 'x', sizeof(path));
+	path[300] = '\0';
+	check_stat("stat, long name", path);
+	for (i = 0; i < PATH_MAX; i += 2)
+		memcpy(path + i, "./", 2);
+	path[sizeof(path) - 1] = '\0';
+	check_stat("stat, long path", path);
+
+	check_lstat("lstat, file", "regular");
+	check_lstat("lstat, hard link", "hard");
+	check_lstat("lstat, link", "link");
+	check_lstat("lstat, dangling", "dangling");
+	check_lstat("lstat, loop", "loop");
+	check_lstat("lstat, no file", "missing");
+	check_lstat("lstat, /proc", "/proc/self");
+
+	read_only = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CALL("fstatat, bad pointer", NR_fstatat, AT_FDCWD, "regular", BAD_POINTER, 0);
+	CALL("fstatat, no file, bad pointer", NR_fstatat, AT_FDCWD, "missing", BAD_POINTER, 0);
+	CALL("fstatat, read-only memory", NR_fstatat, AT_FDCWD, "regular", read_only, 0);
+
+	fd = open("regular", O_RDONLY);
+	check_fstat("fstat, file", fd);
+	CALL("fstat, bad pointer", NR_fstat, fd, BAD_POINTER, 0, 0);
+	CALL("fstat, read-only memory", NR_fstat, fd, read_only, 0, 0);
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	check_stat("stat, /proc/self/fd", path);
+
+	dir = open("tree", O_RDONLY | O_DIRECTORY);
+	check_fstat("fstat, directory", dir);
+	i = open("link", O_PATH | O_NOFOLLOW);
+	check_fstat("fstat, link itself", i);
+	check_fstatat("fstatat, link itself", i, "", AT_EMPTY_PATH);
+	close(i);
+	check_fstat("fstat, bad descriptor", 999);
+	check_fstat("fstat, negative descriptor", -1);
+	if (pipe(fds) == 0) {
+		check_fstat("fstat, pipe", fds[0]);
+		check_fstatat("fstatat, pipe", fds[1], "", AT_EMPTY_PATH);
+		close(fds[0]);
+		close(fds[1]);
+	}
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0) {
+		check_fstat("fstat, socket", fds[0]);
+		close(fds[0]);
+		close(fds[1]);
+	}
+
+	/* With --ashmem-memfd, PRoot asks the driver for the size.  */
+	i = open("/dev/ashmem", O_RDWR);
+	if (i >= 0) {
+		show("ashmem", ioctl(i, MY_ASHMEM_SET_SIZE, 12345));
+		check_fstat("fstat, ashmem", i);
+		check_fstatat("fstatat, ashmem", i, "", AT_EMPTY_PATH);
+		check_fstat("fstat, file again", fd);
+		close(i);
+	}
+
+	check_fstatat("fstatat, cwd", AT_FDCWD, "regular", 0);
+	check_fstatat("fstatat, link", AT_FDCWD, "link", AT_SYMLINK_NOFOLLOW);
+	check_fstatat("fstatat, no automount", AT_FDCWD, "link", AT_NO_AUTOMOUNT);
+	check_fstatat("fstatat, directory", dir, "inner", 0);
+	check_fstatat("fstatat, directory/..", dir, "../link", AT_SYMLINK_NOFOLLOW);
+	check_fstatat("fstatat, descriptor", fd, "", AT_EMPTY_PATH);
+	check_fstatat("fstatat, descriptor of a directory", dir, "", AT_EMPTY_PATH);
+	check_fstatat("fstatat, empty path at cwd", AT_FDCWD, "", AT_EMPTY_PATH);
+	check_fstatat("fstatat, unexpected empty path", fd, "", 0);
+	check_fstatat("fstatat, no directory", fd, "inner", 0);
+	check_fstatat("fstatat, bad descriptor", 999, "inner", 0);
+	check_fstatat("fstatat, unused bad descriptor", 999, "/dev/null", 0);
+	check_fstatat("fstatat, bad descriptor, empty path", 999, "", AT_EMPTY_PATH);
+	check_fstatat("fstatat, bad flags", AT_FDCWD, "regular", 0x40000000);
+
+	thread_fd = fd;
+	if (clone(thread_with_descriptors, stack + sizeof(stack), CLONE_VM | CLONE_FS
+			| CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM, NULL) >= 0) {
+		while (!thread_done)
+			usleep(1000);
+		check_fstat("fstat, same descriptor", fd);
+	}
+
+	unlink("hard");
+	unlink("regular");
+	check_fstat("fstat, removed file", fd);
+	check_fstatat("fstatat, removed file", fd, "", AT_EMPTY_PATH);
+	check_stat("stat, removed file", "regular");
+	close(fd);
+	close(dir);
+
+	chmod("closed", 0755);
+}
+
 static void heap(void)
 {
 	long start, end;
@@ -150,11 +394,16 @@ static void system_name(void)
 	CALL("uname, bad pointer", SYS_uname, BAD_POINTER, 0, 0, 0);
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
-	working_directory();
-	heap();
-	system_name();
+	if (argc > 1 && strcmp(argv[1], "metadata") == 0) {
+		metadata();
+	}
+	else {
+		working_directory();
+		heap();
+		system_name();
+	}
 
 	return failed;
 }

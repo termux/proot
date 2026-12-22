@@ -99,6 +99,7 @@ static void ashmem_memfd_handle_stat(Extension *extension, Tracee *tracee, int f
 		state->chain_state = CS_STAT_ENTERED;
 		state->fd = fd;
 		state->addr = peek_reg(tracee, CURRENT, stat_reg) + offsetof(struct stat, st_size);
+		tracee->sysexit_pending = true;
 		tracee->restart_how = PTRACE_SYSCALL;
 	}
 }

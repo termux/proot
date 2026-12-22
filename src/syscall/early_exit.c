@@ -20,18 +20,28 @@
  * 02110-1301 USA.
  */
 
-#include <sys/uio.h>     /* process_vm_writev(2), */
-#include <sys/utsname.h> /* uname(2), */
-#include <stdbool.h>     /* bool, */
-#include <talloc.h>      /* talloc_*, */
+#include <fcntl.h>            /* AT_*, */
+#include <linux/capability.h> /* struct __user_cap_*, */
+#include <sys/syscall.h>      /* SYS_*, */
+#include <sys/uio.h>          /* process_vm_writev(2), */
+#include <sys/utsname.h>      /* uname(2), */
+#include <errno.h>            /* errno, E*, */
+#include <limits.h>           /* PATH_MAX, */
+#include <stdbool.h>          /* bool, */
+#include <stdint.h>           /* uint64_t, */
+#include <stdio.h>            /* snprintf(3), */
+#include <string.h>           /* strncmp(3), */
+#include <unistd.h>           /* syscall(2), getres*id(2), */
+#include <talloc.h>           /* talloc_*, */
 
-#include "build.h"       /* HAVE_PROCESS_VM, */
+#include "build.h"            /* HAVE_PROCESS_VM, */
 #include "syscall/early_exit.h"
 #include "syscall/syscall.h"
 #include "syscall/sysnum.h"
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
 #include "tracee/abi.h"
+#include "tracee/mem.h"
 #include "arch.h"
 
 #include "attribute.h"
@@ -45,9 +55,8 @@
  * kernel skips the syscall.
  *
  * This is only done for a few frequent syscalls, whose exit stage is
- * known to depend on nothing but the registers and the memory of the
- * tracee, and for 64-bit tracees on 64-bit kernels.  Everything else
- * keeps stopping twice.  */
+ * known to need nothing from the kernel but their result, and for 64-bit
+ * tracees on 64-bit kernels.  Everything else keeps stopping twice.  */
 
 #if defined(ARCH_X86_64) || defined(ARCH_ARM64)
 
@@ -71,6 +80,101 @@ static bool write_result(const Tracee *tracee UNUSED, word_t address UNUSED,
 }
 
 /**
+ * Check whether the kernel answers PRoot as it would answer its tracees
+ * about the files of the host.  They always are in the namespaces and in
+ * the root directory of PRoot, and they have the same identity unless
+ * PRoot has privileges, that a tracee may have dropped.
+ */
+static bool is_unprivileged(void)
+{
+	static int unprivileged = -1;
+
+	if (unprivileged < 0) {
+		struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+		struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3];
+		uid_t ruid, euid, suid;
+		gid_t rgid, egid, sgid;
+
+		unprivileged = getresuid(&ruid, &euid, &suid) == 0
+			&& getresgid(&rgid, &egid, &sgid) == 0
+			&& euid != 0 && ruid == euid && suid == euid
+			&& rgid == egid && sgid == egid
+			&& syscall(SYS_capget, &header, caps) == 0
+			&& caps[0].permitted == 0 && caps[1].permitted == 0;
+	}
+
+	return unprivileged;
+}
+
+/**
+ * Get the path the argument @reg of the syscall @tracee is entering
+ * points to.  This function returns false if @tracee has to make this
+ * syscall: "/proc" isn't the same for all processes, and an empty path
+ * isn't translated.
+ */
+static bool get_translated_path(const Tracee *tracee, char path[PATH_MAX], Reg reg)
+{
+	return read_path(tracee, path, peek_reg(tracee, CURRENT, reg)) > 0
+		&& path[0] == '/'
+		&& (strncmp(path, "/proc", 5) != 0 || (path[5] != '/' && path[5] != '\0'));
+}
+
+/* Size of the structure the kernel fills in, the libc may have its own
+ * one.  All the syscalls handled here use the same.  */
+#if defined(ARCH_X86_64)
+#    define SIZEOF_KERNEL_STAT 144
+#else
+#    define SIZEOF_KERNEL_STAT 128
+#endif
+
+/**
+ * Make fstatat(2) on the host @path in place of @tracee, @address is
+ * where it expects the metadata.  See make_syscall_for() about @result
+ * and the returned value.
+ */
+static bool make_stat_for(const Tracee *tracee, const char *path, int flags,
+			word_t address, word_t *result)
+{
+	uint64_t stats[SIZEOF_KERNEL_STAT / sizeof(uint64_t)];
+
+	if (syscall(SYS_newfstatat, AT_FDCWD, path, stats, flags) < 0) {
+		/* Let the tracee find out about the other errors, they
+		 * might be specific to PRoot.  */
+		if (errno != ENOENT && errno != ENOTDIR)
+			return false;
+
+		*result = (word_t) -errno;
+		return true;
+	}
+
+	/* The kernel has to report bad addresses.  */
+	if (!write_result(tracee, address, stats, sizeof(stats)))
+		return false;
+
+	*result = 0;
+	return true;
+}
+
+/**
+ * Make fstat(2) on the descriptor @fd of @tracee in its place, see the
+ * function above.
+ */
+static bool make_fstat_for(const Tracee *tracee, int fd, word_t address, word_t *result)
+{
+	char path[64]; /* 64 > sizeof("/proc//fd/") + 2 * sizeof(#ULONG_MAX) */
+
+	if (fd < 0)
+		return false;
+
+	/* This isn't about the path of the file, but about the file
+	 * itself, even if it was removed or if it never had a name.  */
+	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee->pid, fd);
+
+	/* The error isn't the same for a bad descriptor.  */
+	return make_stat_for(tracee, path, 0, address, result) && *result == 0;
+}
+
+/**
  * Make the syscall @tracee is entering in its place, and put its result
  * in @result.  Its arguments are translated already.  This function
  * returns false if the tracee has to make it, because the result might
@@ -79,12 +183,44 @@ static bool write_result(const Tracee *tracee UNUSED, word_t address UNUSED,
 static bool make_syscall_for(const Tracee *tracee, word_t *result)
 {
 	const Sysnum sysnum = get_sysnum(tracee, CURRENT);
+	char path[PATH_MAX];
 
 	/* Was it replaced with another syscall?  */
 	if (sysnum != get_sysnum(tracee, ORIGINAL))
 		return false;
 
 	switch (sysnum) {
+	case PR_stat:
+	case PR_lstat:
+		return is_unprivileged()
+			&& get_translated_path(tracee, path, SYSARG_1)
+			&& make_stat_for(tracee, path, sysnum == PR_lstat ? AT_SYMLINK_NOFOLLOW : 0,
+					 peek_reg(tracee, CURRENT, SYSARG_2), result);
+
+	case PR_fstat:
+		return is_unprivileged()
+			&& make_fstat_for(tracee, peek_reg(tracee, CURRENT, SYSARG_1),
+					  peek_reg(tracee, CURRENT, SYSARG_2), result);
+
+	case PR_fstatat64:
+	case PR_newfstatat: {
+		const int flags = peek_reg(tracee, CURRENT, SYSARG_4);
+
+		if (   !is_unprivileged()
+		    || (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT)) != 0)
+			return false;
+
+		/* This is how some C libraries implement fstat(3).  */
+		if (   (flags & AT_EMPTY_PATH) != 0
+		    && read_path(tracee, path, peek_reg(tracee, CURRENT, SYSARG_2)) == 1)
+			return make_fstat_for(tracee, peek_reg(tracee, CURRENT, SYSARG_1),
+					      peek_reg(tracee, CURRENT, SYSARG_3), result);
+
+		return get_translated_path(tracee, path, SYSARG_2)
+			&& make_stat_for(tracee, path, flags,
+					 peek_reg(tracee, CURRENT, SYSARG_3), result);
+	}
+
 	case PR_uname: {
 		struct utsname utsname;
 
@@ -144,7 +280,12 @@ bool finish_syscall_at_enter(Tracee *tracee, int status)
 	case PR_brk:
 	case PR_chdir:
 	case PR_fchdir:
+	case PR_fstat:
+	case PR_fstatat64:
 	case PR_getcwd:
+	case PR_lstat:
+	case PR_newfstatat:
+	case PR_stat:
 	case PR_uname:
 		break;
 

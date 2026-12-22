@@ -53,10 +53,24 @@ run "${NATIVE}" > "${DIR}/system"
 run env -u PROOT_NO_SECCOMP ${PROOT} "${NATIVE}" > "${DIR}/early"
 cmp "${DIR}/system" "${DIR}/early"
 
+# PRoot has this option on Android only.
+ASHMEM=
+if run ${PROOT} --ashmem-memfd "${NATIVE}" >/dev/null 2>&1; then
+    ASHMEM="-0 --ashmem-memfd"
+fi
+
 for HELPER in ${HELPERS}; do
     for OPTIONS in "" "-0" "-0 -l -L" "-k 6.17.0"; do
         run env PROOT_NO_SECCOMP=1 ${PROOT} ${OPTIONS} "${HELPER}" > "${DIR}/usual"
         run env -u PROOT_NO_SECCOMP ${PROOT} ${OPTIONS} "${HELPER}" > "${DIR}/early"
+        cmp "${DIR}/usual" "${DIR}/early"
+    done
+
+    # Without these options, the end of the syscalls about metadata
+    # isn't handled, so they already stop only once.
+    for OPTIONS in "-0" "-l" "-0 -l -L" "-i 1234:5678" ${ASHMEM:+"${ASHMEM}"}; do
+        run env PROOT_NO_SECCOMP=1 ${PROOT} ${OPTIONS} "${HELPER}" metadata > "${DIR}/usual"
+        run env -u PROOT_NO_SECCOMP ${PROOT} ${OPTIONS} "${HELPER}" metadata > "${DIR}/early"
         cmp "${DIR}/usual" "${DIR}/early"
     done
 done
