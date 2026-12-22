@@ -1,14 +1,21 @@
 /* Check what each syscall of the stat(2) family tells about a file:
  *
  *     link_count FILE COUNT
+ *     link_count
  *
  * FILE -- "-" is the standard input -- has to be a regular file of the
  * current user that has COUNT links and contains 8 bytes.  What isn't as
  * expected is printed, and the exit status is 1 then.  Whether the kernel
  * takes NULL for an empty path is printed too, since it depends on its
  * version.
+ *
+ * Without arguments, check a file that was removed, whose name was given
+ * to another one.  The current directory has to be empty and writable.
  */
 #define _GNU_SOURCE
+/* Some 32-bit compilers define it by default, "struct stat64" isn't the
+ * one of the kernel then.  */
+#undef _TIME_BITS
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -87,12 +94,53 @@ static void check_descriptor(const char *what, int fd)
 		AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
 }
 
+/* Make a file with 2 links, "a" and "b", return a descriptor.  */
+static int make_file(void)
+{
+	int fd = open("a", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+	if (fd < 0 || write(fd, "content\n", 8) != 8 || link("a", "b") < 0) {
+		perror("link_count");
+		exit(EXIT_FAILURE);
+	}
+	return fd;
+}
+
+static int check_removed_file(void)
+{
+	int fd = make_file();
+
+	count = 2;
+	check_descriptor("new file", fd);
+
+	unlink("b");
+	count = 1;
+	check_descriptor("one link less", fd);
+
+	unlink("a");
+	count = 0;
+	check_descriptor("removed file", fd);
+
+	/* The files of link2symlink are named after the first link and
+	 * the number of links: this one goes through the same names.  */
+	close(make_file());
+	check_descriptor("removed file, same names", fd);
+	unlink("b");
+	check_descriptor("removed file, same names, one link less", fd);
+
+	unlink("a");
+	close(fd);
+	return failed;
+}
+
 int main(int argc, char *argv[])
 {
 	const char *path = argv[1];
 	Stat stats;
 	int fd, fd2;
 
+	if (argc == 1)
+		return check_removed_file();
 	if (argc != 3)
 		return 2;
 	count = strtoul(argv[2], NULL, 10);

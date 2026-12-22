@@ -11,7 +11,8 @@ fi
 # Moreover, the whole structure was replaced instead of this number.
 # PRoot gave its own to 32-bit x86 programs, whose layout isn't the same,
 # and undid what --root-id had changed when it was used after
-# --link2symlink.
+# --link2symlink.  It also described another file when a descriptor was
+# opened on a removed one whose name was used again.
 
 DIR=${TMPDIR:?}/$(mcookie).l2s
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -64,6 +65,13 @@ done
 
 # The number of links as it is now, not as it was at open(2).
 ${PROOT} -l sh -c "exec 3< a; ln c d; ${NATIVE} - 4 <&3"
+
+mkdir "${DIR}/empty"
+cd "${DIR}/empty"
+for HELPER in ${HELPERS}; do
+    ${PROOT} -l "${HELPER}"
+    env PROOT_NO_SECCOMP=1 ${PROOT} -l "${HELPER}"
+done
 
 cd /
 rm -rf "${DIR}"

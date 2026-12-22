@@ -2273,27 +2273,40 @@ static int read_descriptor_path(const Tracee *tracee, int fd, char path[PATH_MAX
 }
 
 /**
- * Overwrite the number of links with @link_count in the structure the
+ * Replace the number of links with @link_count in the structure the
  * kernel filled in for @sysnum, a syscall of the stat(2) family, at
  * @address in the memory of @tracee.  This function returns -errno if
  * an error occured, otherwise 0.
  */
-static int write_link_count(Tracee *tracee, Sysnum sysnum, word_t address, int link_count)
+static int fix_link_count(Tracee *tracee, Sysnum sysnum, word_t address, int link_count)
 {
-	const bool is_32bit = (sizeof(word_t) == sizeof(uint32_t) || get_abi(tracee) == ABI_2);
-	const uint16_t short_nlink = link_count;
-	const uint32_t nlink = link_count;
+	uint32_t nlink = 0;
+	size_t size = sizeof(nlink);
+	int status;
 
-	if (!is_32bit)
-		return write_data(tracee, address + offsetof(struct stat, st_nlink),
-				&nlink, sizeof(nlink));
-
+	if (sizeof(word_t) == sizeof(uint64_t) && get_abi(tracee) != ABI_2) {
+		address += offsetof(struct stat, st_nlink);
+	}
 	/* All the 32-bit ABIs have the same fields up to this one, but
 	 * they are shorter in the structure of the first syscalls.  */
-	if (sysnum == PR_stat || sysnum == PR_lstat || sysnum == PR_fstat)
-		return write_data(tracee, address + 10, &short_nlink, sizeof(short_nlink));
+	else if (sysnum == PR_stat || sysnum == PR_lstat || sysnum == PR_fstat) {
+		address += 10;
+		size = sizeof(uint16_t);
+	}
+	else {
+		address += 20;
+	}
 
-	return write_data(tracee, address + 20, &nlink, sizeof(nlink));
+	/* Only a removed file has no link at all, another one may have
+	 * been given its name since then: a descriptor still refers to
+	 * the former, whereas @link_count is about the latter.  */
+	status = read_data(tracee, &nlink, address, size);
+	if (status < 0 || nlink == 0)
+		return status;
+
+	/* Note: all supported architectures are little-endian.  */
+	nlink = link_count;
+	return write_data(tracee, address, &nlink, size);
 }
 
 /**
@@ -2431,8 +2444,8 @@ static int handle_sysexit_end(Extension *extension)
 				 * only got its number of links wrong.  The
 				 * other fields are left alone: the owner may
 				 * have been changed by fake_id0 already.  */
-				return write_link_count(tracee, sysnum, peek_reg(tracee, ORIGINAL, sysarg_stat),
-							get_link_count(original));
+				return fix_link_count(tracee, sysnum, peek_reg(tracee, ORIGINAL, sysarg_stat),
+						get_link_count(original));
 			}
 		}
 
