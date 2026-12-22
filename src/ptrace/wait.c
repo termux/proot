@@ -24,6 +24,9 @@
 #include <errno.h>      /* E*, */
 #include <assert.h>     /* assert(3), */
 #include <stdbool.h>    /* bool, true, false, */
+#include <stdint.h>     /* uint64_t, */
+#include <stdio.h>      /* fopen(3), fgets(3), sscanf(3), snprintf(3), */
+#include <inttypes.h>   /* SCNx64, */
 #include <signal.h>     /* SIG*, */
 #include <talloc.h>     /* talloc*, */
 
@@ -100,7 +103,8 @@ static void forget_reaped_ptracees(Tracee *ptracer)
 		next = LIST_NEXT(ptracee, link);
 
 		/* PRoot is the only one to report the death of the
-		 * processes that aren't children of their ptracer.  */
+		 * processes that aren't children of their ptracer, or
+		 * not anymore, see is_released_unreported().  */
 		if (ptracee->parent != ptracer)
 			continue;
 
@@ -298,6 +302,52 @@ int translate_wait_exit(Tracee *ptracer)
 }
 
 /**
+ * Tell whether the process @pid ignores @signal.  Only SIG_IGN can be
+ * seen from another process, not SA_NOCLDWAIT.
+ */
+static bool is_ignoring_signal(pid_t pid, int signal)
+{
+	uint64_t ignored = 0;
+	char path[64];
+	char line[128];
+	FILE *file;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	file = fopen(path, "r");
+	if (file == NULL)
+		return false;
+
+	while (fgets(line, sizeof(line), file) != NULL) {
+		if (sscanf(line, "SigIgn: %" SCNx64, &ignored) == 1)
+			break;
+	}
+	fclose(file);
+
+	return ((ignored >> (signal - 1)) & 1) != 0;
+}
+
+/**
+ * Tell whether the kernel has released @ptracee, which has just died,
+ * without reporting its death to @ptracer, its parent.
+ *
+ * The kernel doesn't keep a process as a zombie for a parent that
+ * ignores SIGCHLD.  A traced process is an exception, since its tracer
+ * is told about its death in any case, but the tracer is PRoot here:
+ * the kernel releases @ptracee as soon as PRoot is told.
+ *
+ * A process that doesn't exist anymore isn't a proof though: @ptracer
+ * may have been told already, if it was blocked in a wait made by the
+ * kernel, waitid(2) for instance.  Such a wait has nothing to report
+ * when @ptracer ignores SIGCHLD, unless @ptracee was created to send
+ * another signal: this unlikely case is neglected, the death of such a
+ * process may be reported twice.
+ */
+static bool is_released_unreported(const Tracee *ptracer, const Tracee *ptracee)
+{
+	return (kill(ptracee->pid, 0) < 0 && is_ignoring_signal(ptracer->pid, SIGCHLD));
+}
+
+/**
  * For the given @ptracee, pass its current @event to its ptracer if
  * this latter is waiting for it, otherwise put the @ptracee in the
  * "waiting for ptracer" state.  This function returns whether
@@ -375,6 +425,12 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 	else if (WIFEXITED(event) || WIFSIGNALED(event)) {
 		PTRACEE.tracing_started = true;
 		keep_stopped = false;
+
+		/* PRoot has to report this death by itself if the kernel
+		 * doesn't, as it does for the processes that aren't
+		 * children of their ptracer.  */
+		if (ptracee->parent == ptracer && is_released_unreported(ptracer, ptracee))
+			ptracee->parent = NULL;
 	}
 
 	/* A process is not traced right from the TRACEME request; it
