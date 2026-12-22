@@ -786,6 +786,14 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 #ifdef ARCH_ARM64
 	child->is_aarch32 = parent->is_aarch32;
 #endif
+#ifdef ARCH_X86_64
+	/* The ABI is told by the registers saved at the latest syscall
+	 * PRoot handled (see get_abi()).  This child has made none yet,
+	 * but it runs the same program as its parent.  Without these, the
+	 * first syscall of a 32-bit child would be looked up as a 64-bit
+	 * one, to know whether its exit stage has to be handled.  */
+	child->_regs[ORIGINAL] = parent->_regs[ORIGINAL];
+#endif
 
 	/* The child starts with a copy of the registers its parent
 	 * had when entering the syscall, ie. with the arguments PRoot
