@@ -10,6 +10,8 @@
 #include <limits.h>    /* PATH_MAX, */
 #include <ctype.h>     /* isdigit, */
 #include <stdbool.h>   /* bool, true, false, */
+#include <stddef.h>    /* offsetof(), */
+#include <stdint.h>    /* uint*_t, */
 #include <dirent.h>    /* DT_LNK, IFTODT, */
 #include <talloc.h>    /* talloc_*, */
 
@@ -17,6 +19,7 @@
 #include "execve/execve.h"
 #include "extension/extension.h"
 #include "tracee/tracee.h"
+#include "tracee/abi.h"
 #include "tracee/mem.h"
 #include "tracee/statx.h"
 #include "syscall/syscall.h"
@@ -2246,6 +2249,54 @@ static void handle_rmdir_exit(Tracee *tracee, Reg sysarg)
 }
 
 /**
+ * Copy in @path the host path of the file the descriptor @fd of
+ * @tracee refers to, c.f. readlink_proc_pid_fd().  This function
+ * returns -errno if an error occured, otherwise 0.
+ */
+static int read_descriptor_path(const Tracee *tracee, int fd, char path[PATH_MAX])
+{
+	size_t length;
+	int status;
+
+	status = readlink_proc_pid_fd(tracee->pid, fd, path);
+	if (status < 0) {
+		VERBOSE(tracee, 3, "link2symlink: readlink_proc_pid_fd failed, status=%d", status);
+		return status;
+	}
+
+	length = strlen(path);
+	if (   length > strlen(DELETED_SUFFIX)
+	    && strcmp(path + length - strlen(DELETED_SUFFIX), DELETED_SUFFIX) == 0)
+		path[length - strlen(DELETED_SUFFIX)] = '\0';
+
+	return 0;
+}
+
+/**
+ * Overwrite the number of links with @link_count in the structure the
+ * kernel filled in for @sysnum, a syscall of the stat(2) family, at
+ * @address in the memory of @tracee.  This function returns -errno if
+ * an error occured, otherwise 0.
+ */
+static int write_link_count(Tracee *tracee, Sysnum sysnum, word_t address, int link_count)
+{
+	const bool is_32bit = (sizeof(word_t) == sizeof(uint32_t) || get_abi(tracee) == ABI_2);
+	const uint16_t short_nlink = link_count;
+	const uint32_t nlink = link_count;
+
+	if (!is_32bit)
+		return write_data(tracee, address + offsetof(struct stat, st_nlink),
+				&nlink, sizeof(nlink));
+
+	/* All the 32-bit ABIs have the same fields up to this one, but
+	 * they are shorter in the structure of the first syscalls.  */
+	if (sysnum == PR_stat || sysnum == PR_lstat || sysnum == PR_fstat)
+		return write_data(tracee, address + 10, &short_nlink, sizeof(short_nlink));
+
+	return write_data(tracee, address + 20, &nlink, sizeof(nlink));
+}
+
+/**
  * sizeof(struct stat) cut to contain only fields that are at same addresses
  * regardless of whenever tracee is 32-bit or 64-bit.
  *
@@ -2304,6 +2355,12 @@ static int handle_sysexit_end(Extension *extension)
 		struct stat finalStat;
 		int link_count;
 
+		/* Get the address of the 'stat' structure.  */
+		if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat)
+			sysarg_stat = SYSARG_3;
+		else
+			sysarg_stat = SYSARG_2;
+
 		/* Override only if it succeed.  */
 		result = peek_reg(tracee, CURRENT, SYSARG_RESULT);
 		if (result != 0)
@@ -2311,14 +2368,9 @@ static int handle_sysexit_end(Extension *extension)
 
 		if (sysnum == PR_fstat64 || sysnum == PR_fstat) {
 			#ifndef USERLAND
-				status = readlink_proc_pid_fd(tracee->pid, peek_reg(tracee, MODIFIED, SYSARG_1), original);
-				if (status < 0) {
-					VERBOSE(tracee, 3, "link2symlink: readlink_proc_pid_fd failed, status=%d", status);
+				status = read_descriptor_path(tracee, peek_reg(tracee, MODIFIED, SYSARG_1), original);
+				if (status < 0)
 					return 0; // Don't alter syscall result
-				}
-				if (strlen(original) > strlen(DELETED_SUFFIX) &&
-						strcmp(original + strlen(original) - strlen(DELETED_SUFFIX), DELETED_SUFFIX) == 0)
-					original[strlen(original) - strlen(DELETED_SUFFIX)] = '\0';
 			#endif
 			#ifdef USERLAND
 				size = read_string(tracee, original, peek_reg(tracee, CURRENT, SYSARG_2), PATH_MAX);
@@ -2328,15 +2380,29 @@ static int handle_sysexit_end(Extension *extension)
 					return -ENAMETOOLONG;
 			#endif
 		} else {
+			word_t address;
+
 			if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat)
 				sysarg_path = SYSARG_2;
 			else
 				sysarg_path = SYSARG_1;
-			size = read_string(tracee, original, peek_reg(tracee, MODIFIED, sysarg_path), PATH_MAX);
+
+			/* Linux 6.11 and later take NULL for an empty path.  */
+			address = peek_reg(tracee, MODIFIED, sysarg_path);
+			size = (address != 0 ? read_string(tracee, original, address, PATH_MAX) : 1);
 			if (size < 0)
 				return size;
 			if (size >= PATH_MAX)
 				return -ENAMETOOLONG;
+
+			/* The path can't be empty without AT_EMPTY_PATH: this
+			 * is about the descriptor itself.  Some C libraries
+			 * make fstat(3) this way, glibc 2.36 for instance.  */
+			if (size <= 1) {
+				status = read_descriptor_path(tracee, peek_reg(tracee, MODIFIED, SYSARG_1), original);
+				if (status < 0)
+					return 0; // Don't alter syscall result
+			}
 		}
 
 		name = strrchr(original, '/');
@@ -2361,9 +2427,12 @@ static int handle_sysexit_end(Extension *extension)
 				if (status < 0 || !is_final_file(original))
 					return 0;
 
-				strcpy(final,original);
-				finalStat = statl;
-				goto final_proc_stat;
+				/* The kernel reported this very file, so it
+				 * only got its number of links wrong.  The
+				 * other fields are left alone: the owner may
+				 * have been changed by fake_id0 already.  */
+				return write_link_count(tracee, sysnum, peek_reg(tracee, ORIGINAL, sysarg_stat),
+							get_link_count(original));
 			}
 		}
 
@@ -2396,18 +2465,11 @@ static int handle_sysexit_end(Extension *extension)
 		if (lstat(final, &finalStat) < 0)
 			return 0;
 
-		final_proc_stat:
 		link_count = get_link_count(final);
 		if (link_count < 0)
 			return 0;
 
 		finalStat.st_nlink = link_count;
-
-		/* Get the address of the 'stat' structure.  */
-		if (sysnum == PR_fstatat64 || sysnum == PR_newfstatat)
-			sysarg_stat = SYSARG_3;
-		else
-			sysarg_stat = SYSARG_2;
 
 		#ifdef USERLAND
 			/* Overwrite the stat struct with the correct number of "links". */
