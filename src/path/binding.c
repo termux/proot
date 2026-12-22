@@ -116,19 +116,50 @@ static void print_bindings(const Tracee *tracee)
 }
 
 /**
+ * Tell whether @ref is either @path or one of its parent directories,
+ * ie. whether compare_paths2() returns PATHS_ARE_EQUAL or
+ * PATH1_IS_PREFIX for them.  All the bindings are compared with every
+ * component of every translated path, and most of them don't match:
+ * the lengths and a single character are enough to tell so.  Note that
+ * @length is the length of @path without its trailing '/', if any.
+ */
+static inline bool is_path_or_parent(const Path *ref, const char *path, size_t length)
+{
+	size_t ref_length = ref->length;
+
+	assert(ref_length > 0);
+
+	/* Ignore the potential trailing '/', as done for @path.  */
+	if (ref->path[ref_length - 1] == '/')
+		ref_length--;
+
+	if (ref_length > length)
+		return false;
+
+	if (ref_length < length && path[ref_length] != '/')
+		return false;
+
+	return memcmp(ref->path, path, ref_length) == 0;
+}
+
+/**
  * Get the binding for the given @path (relatively to the given
  * binding @side).
  */
 Binding *get_binding(const Tracee *tracee, Side side, const char path[PATH_MAX])
 {
+	size_t path_length;
 	Binding *binding;
-	size_t path_length = strlen(path);
 
 	/* Sanity checks.  */
 	assert(path != NULL && path[0] == '/');
 
+	/* Remove the potential trailing '/' for the comparisons.  */
+	path_length = strlen(path);
+	if (path[path_length - 1] == '/')
+		path_length--;
+
 	CIRCLEQ_FOREACH_(tracee, binding, side) {
-		Comparison comparison;
 		const Path *ref;
 
 		switch (side) {
@@ -145,9 +176,7 @@ Binding *get_binding(const Tracee *tracee, Side side, const char path[PATH_MAX])
 			return NULL;
 		}
 
-		comparison = compare_paths2(ref->path, ref->length, path, path_length);
-		if (   comparison != PATHS_ARE_EQUAL
-		    && comparison != PATH1_IS_PREFIX)
+		if (!is_path_or_parent(ref, path, path_length))
 			continue;
 
 		/* Avoid false positive when a prefix of the rootfs is
