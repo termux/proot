@@ -251,8 +251,7 @@ static void ignored_other_signal(void)
 }
 
 /* Return the status of the case run by the process @pid, which is killed
- * if it is blocked.  Any other signal, SIGALRM for instance, is left
- * pending as long as PRoot holds a tracer in its wait.  */
+ * if it is blocked.  */
 static int wait_case(pid_t pid)
 {
 	int status;
@@ -267,11 +266,7 @@ static int wait_case(pid_t pid)
 		usleep(100000);
 	}
 
-	/* PRoot may hold this tracer until its tracees are dead too, but it
-	 * doesn't always survive when they are all killed at once.  */
 	fprintf(stderr, "blocked\n");
-	kill(pid, SIGKILL);
-	usleep(200000);
 	kill(-pid, SIGKILL);
 	CHECK(waitpid(pid, &status, 0) == pid);
 	return status;

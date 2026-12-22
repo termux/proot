@@ -176,8 +176,15 @@ typedef struct tracee {
 		size_t nb_ptracees;
 		LIST_HEAD(zombies, tracee) zombies;
 
+		/* The ptracee this ptracer is sleeping for, -1 for any,
+		 * and the options of this wait(2).  It is 0 if it isn't
+		 * sleeping, or if PRoot has just woken it up, see
+		 * translate_wait_enter().  */
 		pid_t wait_pid;
 		word_t wait_options;
+
+		/* True if SIGCHLD is enough to wake it up.  */
+		bool is_woken_by_sigchld;
 
 		enum {
 			DOESNT_WAIT = 0,
@@ -265,6 +272,16 @@ typedef struct tracee {
 	 * the event loop must not expect the former.  Set at the end of
 	 * the sysenter stage by translate_syscall().  */
 	bool voided_syscall_cancelled;
+
+#if defined(ARCH_ARM_EABI)
+	/* True when a syscall that PRoot had replaced was interrupted, and
+	 * is maybe about to be restarted.  32-bit ARM kernels do this
+	 * without going back to user-space, and they restart the syscall
+	 * that was put in place of the original one, whatever the
+	 * registers are.  Thus the next sysenter stage has to be reached
+	 * and to set the syscall number in any case.  */
+	bool has_stale_sysnum;
+#endif
 
 	/* True when an outer-seccomp SIGSYS was preceded by a synthesized
 	 * sysexit (translate_syscall) that may have poked SYSARG_RESULT.  On

@@ -27,10 +27,13 @@
 #include <stdint.h>     /* uint64_t, */
 #include <inttypes.h>   /* SCNx64, */
 #include <signal.h>     /* SIG*, */
+#include <sys/syscall.h> /* SYS_tkill, */
+#include <unistd.h>     /* syscall(2), getpid(2), */
 #include <talloc.h>     /* talloc*, */
 
 #include "ptrace/wait.h"
 #include "ptrace/ptrace.h"
+#include "syscall/syscall.h"
 #include "syscall/sysnum.h"
 #include "syscall/chain.h"
 #include "tracee/tracee.h"
@@ -39,6 +42,16 @@
 #include "tracee/mem.h"
 
 #include "attribute.h"
+
+/* Results of a syscall that a signal has interrupted.  Only tracers see
+ * them: the kernel then restarts this syscall or makes it fail with
+ * EINTR.  */
+#ifndef ERESTARTSYS
+#define ERESTARTSYS	512
+#endif
+#ifndef ERESTARTNOHAND
+#define ERESTARTNOHAND	514
+#endif
 
 static const char *stringify_event(int event) UNUSED;
 static const char *stringify_event(int event)
@@ -143,13 +156,46 @@ static bool is_emulated_ptracee(const Tracee *ptracer, pid_t pid, word_t wait_op
 }
 
 /**
- * Translate the wait syscall made by @ptracer into a "void" syscall
- * if the expected pid is one of its ptracees, in order to emulate the
- * ptrace mechanism within PRoot.  This function returns -errno if an
+ * Tell whether SIGCHLD interrupts the syscall @tracee is entering, ie.
+ * whether it doesn't block this signal.
+ */
+static bool is_interrupted_by_sigchld(const Tracee *tracee)
+{
+	static bool is_supported = true;
+	static bool is_checked = false;
+	uint64_t blocked;
+	pid_t tracer;
+
+	/* PRoot doesn't emulate the request below, and warns about it: a
+	 * nested PRoot must not even try.  */
+	if (!is_checked) {
+		is_checked = true;
+		if (read_proc_status_field(getpid(), "TracerPid: %d", &tracer) && tracer != 0)
+			is_supported = false;
+	}
+
+	if (!is_supported)
+		return false;
+
+	/* It requires Linux >= 3.11.  */
+	if (ptrace(PTRACE_GETSIGMASK, tracee->pid, sizeof(blocked), &blocked) < 0) {
+		is_supported = (errno == ESRCH);
+		return false;
+	}
+
+	return ((blocked >> (SIGCHLD - 1)) & 1) == 0;
+}
+
+/**
+ * Translate the wait syscall made by @ptracer if the expected pid is
+ * one of its ptracees, in order to emulate the ptrace mechanism within
+ * PRoot: @ptracer sleeps until one of them has something to report,
+ * unless this is already the case.  This function returns -errno if an
  * error occured (unsupported request), otherwise 0.
  */
 int translate_wait_enter(Tracee *ptracer)
 {
+	word_t options;
 	pid_t pid;
 
 	PTRACER.waits_in = WAITS_IN_KERNEL;
@@ -163,15 +209,84 @@ int translate_wait_enter(Tracee *ptracer)
 	/* Don't emulate the ptrace mechanism if the requested pid is
 	 * not a ptracee.  */
 	pid = (pid_t) peek_reg(ptracer, ORIGINAL, SYSARG_1);
-	if (pid != -1 && !is_emulated_ptracee(ptracer, pid, peek_reg(ptracer, ORIGINAL, SYSARG_3)))
+	options = peek_reg(ptracer, ORIGINAL, SYSARG_3);
+	if (pid != -1 && !is_emulated_ptracee(ptracer, pid, options))
 		return 0;
+
+	PTRACER.waits_in = WAITS_IN_PROOT;
 
 	/* This syscall is canceled at the enter stage in order to be
 	 * handled at the exit stage.  */
-	set_sysnum(ptracer, PR_void);
-	PTRACER.waits_in = WAITS_IN_PROOT;
+	if (   (options & WNOHANG) != 0
+	    || get_stopped_ptracee(ptracer, pid, true, options) != NULL) {
+		set_sysnum(ptracer, PR_void);
+		return 0;
+	}
+
+	/* This ptracer has to wait, but PRoot must not keep it stopped
+	 * meanwhile: the kernel delivers no signal to a stopped process,
+	 * and doesn't tell PRoot about them.  Even SIGKILL needs PRoot to
+	 * restart this process.  So make it sleep in the kernel, without
+	 * a timeout or a file descriptor to poll, ie. until a signal
+	 * interrupts it.  The first argument isn't used then, but the
+	 * original one is needed to restart this syscall, see
+	 * go_on_waiting().  */
+	set_sysnum(ptracer, PR_ppoll);
+	poke_reg(ptracer, SYSARG_2, 0);
+	poke_reg(ptracer, SYSARG_3, 0);
+	poke_reg(ptracer, SYSARG_4, 0);
+
+	PTRACER.wait_pid = pid;
+	PTRACER.wait_options = options;
+	PTRACER.is_woken_by_sigchld = is_interrupted_by_sigchld(ptracer);
+
+	check_wakeup(ptracer);
 
 	return 0;
+}
+
+/**
+ * Interrupt the wait of @ptracer, whether the kernel or PRoot makes it,
+ * for @ptracer to make it again.  This is invisible to it: the event
+ * loop discards this signal, which can't be blocked.
+ */
+void interrupt_wait(Tracee *ptracer)
+{
+	PTRACER.wait_pid = 0;
+
+	if (syscall(SYS_tkill, ptracer->pid, SIGSTOP) == 0)
+		ptracer->sigstop = SIGSTOP_IGNORED;
+}
+
+/**
+ * Tell whether the SIGSTOP that has stopped @tracee was sent by PRoot to
+ * interrupt a syscall, see interrupt_wait() for instance.
+ */
+static bool is_interrupted_by_proot(const Tracee *tracee)
+{
+	siginfo_t siginfo;
+
+	/* The first SIGSTOP of a new process is ignored too, but it is
+	 * sent by the kernel.  */
+	if (   tracee->sigstop != SIGSTOP_IGNORED
+	    || ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &siginfo) < 0)
+		return false;
+
+	/* The sender is unknown from another PID namespace.  */
+	return (siginfo.si_code == SI_TKILL
+		&& (siginfo.si_pid == getpid() || siginfo.si_pid == 0));
+}
+
+/**
+ * Ensure that @ptracer, which is about to sleep until a signal
+ * interrupts it, doesn't miss a signal that it got just before.  This
+ * happens when PRoot replaces a syscall with another one without going
+ * back to @ptracer: signals are then kept until the end of the latter.
+ */
+void check_wakeup(Tracee *ptracer)
+{
+	if (PTRACER.wait_pid == 0 || ptracer->chain.suppressed_signal != 0)
+		interrupt_wait(ptracer);
 }
 
 /**
@@ -248,6 +363,52 @@ static int update_wait_status(Tracee *ptracer, Tracee *ptracee)
 }
 
 /**
+ * Make @ptracer wait again since there's nothing to report to it yet.
+ * This function returns the value its result register needs for that.
+ */
+static int go_on_waiting(Tracee *ptracer)
+{
+	int status;
+
+	/* It isn't back from its sleep: there was something to report at
+	 * the enter stage, but the ptracee was killed in the meantime.
+	 * Move the instruction pointer back to the original trap, and
+	 * restore the only register that isn't restored with others at
+	 * the end of the exit stage.  */
+	if (is_voided_syscall(ptracer, MODIFIED)) {
+		RegVersion version = (ptracer->restore_original_regs_after_seccomp_event
+				? ORIGINAL_SECCOMP_REWRITE : ORIGINAL);
+
+		poke_reg(ptracer, INSTR_POINTER, peek_reg(ptracer, CURRENT, INSTR_POINTER)
+						- get_systrap_size(ptracer));
+
+		return peek_reg(ptracer, version,
+				SYSTRAP_NUM == SYSARG_RESULT ? SYSARG_NUM : SYSARG_1);
+	}
+
+	/* A signal has interrupted its sleep.  Recent kernels report
+	 * EFAULT in this case if the first argument isn't an address,
+	 * even though there's nothing to read or write there.  Any other
+	 * result means that it can't sleep, it must know that.  */
+	status = (int) peek_reg(ptracer, CURRENT, SYSARG_RESULT);
+	if (status != -ERESTARTNOHAND && status != -EINTR && status != -EFAULT)
+		return status;
+
+#if defined(ARCH_ARM_EABI)
+	/* See the definition of has_stale_sysnum.  */
+	ptracer->has_stale_sysnum = true;
+	ptracer->sysexit_pending = true;
+	ptracer->restart_how = PTRACE_SYSCALL;
+#endif
+
+	/* Now, @ptracer looks like it was interrupted while it was
+	 * waiting for real.  The kernel does the rest: it calls the
+	 * handler of this signal, if any, then it makes the wait fail
+	 * with EINTR or restarts it, it stops or kills @ptracer, ...  */
+	return -ERESTARTSYS;
+}
+
+/**
  * Emulate the wait* syscall made by @ptracer if it was in the context
  * of the ptrace mechanism. This function returns -errno if an error
  * occured, otherwise the pid of the expected tracee.
@@ -261,6 +422,7 @@ int translate_wait_exit(Tracee *ptracer)
 
 	assert(PTRACER.waits_in == WAITS_IN_PROOT);
 	PTRACER.waits_in = DOESNT_WAIT;
+	PTRACER.wait_pid = 0;
 
 	pid = (pid_t) peek_reg(ptracer, ORIGINAL, SYSARG_1);
 	options = peek_reg(ptracer, ORIGINAL, SYSARG_3);
@@ -269,10 +431,6 @@ int translate_wait_exit(Tracee *ptracer)
 	 * passed to its ptracer?  */
 	ptracee = get_stopped_ptracee(ptracer, pid, true, options);
 	if (ptracee == NULL) {
-		/* Is there still living ptracees?  */
-		if (PTRACER.nb_ptracees == 0)
-			return -ECHILD;
-
 		/* Non blocking wait(2) ?  */
 		if ((options & WNOHANG) != 0) {
 			/* if WNOHANG was specified and one or more
@@ -284,13 +442,7 @@ int translate_wait_exit(Tracee *ptracer)
 			return (has_ptracees(ptracer, pid, options) ? 0 : -ECHILD);
 		}
 
-		/* Otherwise put this ptracer in the "waiting for
-		 * ptracee" state, it will be woken up in
-		 * handle_ptracee_event() later.  */
-		PTRACER.wait_pid = pid;
-		PTRACER.wait_options = options;
-
-		return 0;
+		return go_on_waiting(ptracer);
 	}
 
 	status = update_wait_status(ptracer, ptracee);
@@ -334,10 +486,34 @@ static bool is_released_unreported(const Tracee *ptracer, const Tracee *ptracee)
 }
 
 /**
- * For the given @ptracee, pass its current @event to its ptracer if
- * this latter is waiting for it, otherwise put the @ptracee in the
- * "waiting for ptracer" state.  This function returns whether
- * @ptracee shall be kept in the stop state or not.
+ * Notify asynchronously @ptracer that @ptracee has something to report,
+ * as the kernel does, and wake @ptracer up if it is waiting for that.
+ */
+static void notify_ptracer(Tracee *ptracer, const Tracee *ptracee)
+{
+	bool is_waited = ((PTRACER.wait_pid == -1 || PTRACER.wait_pid == ptracee->pid)
+			&& EXPECTED_WAIT_CLONE(PTRACER.wait_options, ptracee));
+
+	/* One signal is enough most of the time.  It is sent to this very
+	 * thread: PRoot can't choose which one a signal sent to the whole
+	 * process interrupts.  */
+	if (is_waited && PTRACER.is_woken_by_sigchld) {
+		PTRACER.wait_pid = 0;
+		(void) syscall(SYS_tkill, ptracer->pid, SIGCHLD);
+		return;
+	}
+
+	kill(ptracer->pid, SIGCHLD);
+
+	if (is_waited)
+		interrupt_wait(ptracer);
+}
+
+/**
+ * For the given @ptracee, put it in the "waiting for ptracer" state, and
+ * tell its ptracer that there's an @event to report, see
+ * translate_wait_exit().  This function returns whether @ptracee shall
+ * be kept in the stop state or not.
  */
 bool handle_ptracee_event(Tracee *ptracee, int event)
 {
@@ -400,6 +576,11 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 			handled_by_proot_first_may_suppress = true;
 			break;
 
+		case SIGSTOP:
+			/* Its ptracer must not see this one.  */
+			if (is_interrupted_by_proot(ptracee))
+				return false;
+			/* Fall through.  */
 		default:
 			PTRACEE.tracing_started = true;
 			break;
@@ -472,35 +653,7 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 	PTRACEE.event4.ptracer.value   = event;
 	PTRACEE.event4.ptracer.pending = true;
 
-	/* Notify asynchronously the ptracer about this event, as the
-	 * kernel does.  */
-	kill(ptracer->pid, SIGCHLD);
-
-	/* Note: wait_pid is set in translate_wait_exit() if no
-	 * ptracee event was pending when the ptracer started to
-	 * wait.  */
-	if (   (PTRACER.wait_pid == -1 || PTRACER.wait_pid == ptracee->pid)
-	    && EXPECTED_WAIT_CLONE(PTRACER.wait_options, ptracee)) {
-		bool restarted;
-		int status;
-
-		status = update_wait_status(ptracer, ptracee);
-		if (status == 0)
-			chain_next_syscall(ptracer);
-		else
-			poke_reg(ptracer, SYSARG_RESULT, (word_t) status);
-
-		/* Write ptracer's register cache back.  */
-		(void) push_regs(ptracer);
-
-		/* Restart the ptracer.  */
-		PTRACER.wait_pid = 0;
-		restarted = restart_tracee(ptracer, 0);
-		if (!restarted)
-			keep_stopped = false;
-
-		return keep_stopped;
-	}
+	notify_ptracer(ptracer, ptracee);
 
 	return keep_stopped;
 }

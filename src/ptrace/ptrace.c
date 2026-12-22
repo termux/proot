@@ -32,6 +32,7 @@
 
 #include "ptrace/ptrace.h"
 #include "ptrace/user.h"
+#include "ptrace/wait.h"
 #include "tracee/tracee.h"
 #include "syscall/sysnum.h"
 #include "tracee/reg.h"
@@ -159,17 +160,11 @@ int translate_ptrace_exit(Tracee *tracee)
 		attach_to_ptracer(ptracee, ptracer);
 
 		/* Detect when the ptracer has gone to wait before the
-		 * ptracee did the ptrace(ATTACHME) request.  */
-		if (PTRACER.waits_in == WAITS_IN_KERNEL) {
-			status = kill(ptracer->pid, SIGSTOP);
-			if (status < 0)
-				note(tracee, WARNING, INTERNAL,
-					"can't wake ptracer %d", ptracer->pid);
-			else {
-				ptracer->sigstop = SIGSTOP_IGNORED;
-				PTRACER.waits_in = WAITS_IN_PROOT;
-			}
-		}
+		 * ptracee did the ptrace(ATTACHME) request.  The kernel
+		 * restarts this wait, unless it has just ended with the
+		 * report of another child, which must not be lost.  */
+		if (PTRACER.waits_in == WAITS_IN_KERNEL)
+			interrupt_wait(ptracer);
 
 		/* Disable seccomp acceleration for this tracee and
 		 * all its children since we can't assume what are the

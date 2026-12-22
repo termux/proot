@@ -115,17 +115,20 @@ int handle_seccomp_event(Tracee* tracee)
 #endif
 	tracee->restore_sysarg1_after_sigsys = false;
 
-	/* Save regs so they can be restored at end of replaced call.  */
-	save_current_regs(tracee, ORIGINAL_SECCOMP_REWRITE);
-
 	/* X86 uses orig_rax when selecting syscall,
 	 * however at this point we are after syscall has been rejected
-	 * and orig_rax was reset to -1.  */
+	 * and orig_rax was reset to -1 (before Linux 4.8).  */
 #if defined(ARCH_X86_64)
 	tracee->_regs[CURRENT].orig_rax = tracee->_regs[CURRENT].rax;
 #elif defined(ARCH_X86)
 	tracee->_regs[CURRENT].orig_eax = tracee->_regs[CURRENT].eax;
 #endif
+
+	/* Save regs so they can be restored at end of replaced call.
+	 * That includes orig_rax: if a signal interrupts this call, the
+	 * kernel then handles its result as the one of a syscall, ie. it
+	 * restarts the original one or makes it fail with EINTR.  */
+	save_current_regs(tracee, ORIGINAL_SECCOMP_REWRITE);
 
 	print_current_regs(tracee, 3, "seccomp SIGSYS");
 

@@ -999,14 +999,14 @@ bool seccomp_ptrace_event_is_supported()
 /**
  * Restart the given @tracee with the specified @signal.  This
  * function returns false if the tracee was not restarted (error or
- * put in the "waiting for ptracee" state), otherwise true.
+ * put in the "stopped" state), otherwise true.
  */
 bool restart_tracee(Tracee *tracee, int signal)
 {
 	int status;
 
-	/* Put in the "stopped"/"waiting for ptracee" state?.  */
-	if (tracee->as_ptracer.wait_pid != 0 || signal == -1)
+	/* Put in the "stopped" state?.  */
+	if (signal == -1)
 		return false;
 
 	/* Restart the tracee and stop it at the next instruction, or

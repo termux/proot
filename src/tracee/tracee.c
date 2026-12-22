@@ -108,16 +108,29 @@ static int remove_tracee(Tracee *tracee)
 
 		/* Its tracees are now free.  */
 		if (relative->as_ptracee.ptracer == tracee) {
-			/* Release the pending event, if any.  */
 			relative->as_ptracee.ptracer = NULL;
 
-			if (relative->as_ptracee.event4.proot.pending) {
-				event = handle_tracee_event(relative,
-							relative->as_ptracee.event4.proot.value);
-				(void) restart_tracee(relative, event);
+			/* Unless they must not survive their tracer: a
+			 * nested PRoot asks for this, as its tracees
+			 * would run outside of its guest otherwise.  What
+			 * they were about to do must not happen either.  */
+			if ((relative->as_ptracee.options & PTRACE_O_EXITKILL) != 0) {
+				(void) kill(relative->pid, SIGKILL);
+				relative->as_ptracee.event4.proot.pending = false;
 			}
-			else if (relative->as_ptracee.event4.ptracer.pending) {
+
+			/* Release the ones that are kept stopped, whether
+			 * their tracer knew about it or not.  If PRoot has
+			 * handled their event already, it has decided how
+			 * to restart them.  This matters for the ones that
+			 * were killed too: SIGKILL has no effect on a
+			 * process that is stopped because it is exiting.  */
+			if (!relative->running
+			    && (relative->as_ptracee.event4.proot.pending
+				|| relative->restart_how != 0)) {
 				event = relative->as_ptracee.event4.proot.value;
+				if (relative->as_ptracee.event4.proot.pending)
+					event = handle_tracee_event(relative, event);
 				(void) restart_tracee(relative, event);
 			}
 
@@ -160,17 +173,11 @@ static int remove_tracee(Tracee *tracee)
 
 	detach_from_ptracer(tracee);
 
-	/* Wake its ptracer if there's nothing else to wait for.  */
-	if (PTRACER.nb_ptracees == 0 && PTRACER.wait_pid != 0) {
-		/* Update the return value of ptracer's wait(2).  */
-		poke_reg(ptracer, SYSARG_RESULT, -ECHILD);
-
-		/* Don't forget to write its register cache back.  */
-		(void) push_regs(ptracer);
-
-		PTRACER.wait_pid = 0;
-		(void) restart_tracee(ptracer, 0);
-	}
+	/* Wake its ptracer if there's nothing else to wait for: the
+	 * kernel reports the error once it waits again.  */
+	if (PTRACER.wait_pid == tracee->pid
+	    || (PTRACER.wait_pid == -1 && PTRACER.nb_ptracees == 0))
+		interrupt_wait(ptracer);
 
 	return 0;
 }
@@ -937,7 +944,8 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 		/* All these flags are inheritable, no matter why this
 		 * child is being traced.  */
 		child->as_ptracee.options |= (parent->as_ptracee.options
-					      & ( PTRACE_O_TRACECLONE
+					      & ( PTRACE_O_EXITKILL
+						| PTRACE_O_TRACECLONE
 						| PTRACE_O_TRACEEXEC
 						| PTRACE_O_TRACEEXIT
 						| PTRACE_O_TRACEFORK

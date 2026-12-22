@@ -309,6 +309,16 @@ int push_specific_regs(Tracee *tracee, bool including_sysnum)
 {
 	int status;
 
+#if defined(ARCH_ARM_EABI)
+	/* The number the kernel has in mind may not be the one in the
+	 * registers, even if PRoot didn't change this latter.  */
+	if (including_sysnum && tracee->has_stale_sysnum) {
+		tracee->has_stale_sysnum = false;
+		(void) ptrace(PTRACE_SET_SYSCALL, tracee->pid, 0,
+			REG(tracee, CURRENT, SYSARG_NUM));
+	}
+#endif
+
 	if (tracee->_regs_were_changed
 			|| (tracee->restore_original_regs && tracee->restore_original_regs_after_seccomp_event)) {
 		/* At the very end of a syscall, with regard to the

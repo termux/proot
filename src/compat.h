@@ -111,6 +111,9 @@
 #    ifndef PTRACE_LISTEN
 #        define PTRACE_LISTEN		0x4208
 #    endif
+#    ifndef PTRACE_GETSIGMASK
+#        define PTRACE_GETSIGMASK	0x420a
+#    endif
 #    ifndef PTRACE_O_TRACESYSGOOD
 #        define PTRACE_O_TRACESYSGOOD	0x00000001
 #    endif
