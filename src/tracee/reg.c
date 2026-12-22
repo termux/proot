@@ -466,19 +466,19 @@ int push_regs_of_skipped_syscall(Tracee *tracee)
 {
 	Reg reg;
 
-	for (reg = SYSARG_1; reg <= SYSARG_6; reg++) {
+	for (reg = SYSARG_NUM; reg <= SYSARG_6; reg++) {
 		/* On AArch64, SYSARG_1 is also the result register.  */
 		if (reg_offset[reg] != reg_offset[SYSARG_RESULT])
 			poke_reg(tracee, reg, peek_reg(tracee, ORIGINAL, reg));
 	}
 	poke_reg(tracee, STACK_POINTER, peek_reg(tracee, ORIGINAL, STACK_POINTER));
 
+	print_current_regs(tracee, 4, "early sysexit end");
+
 #if defined(ARCH_X86_64)
 	/* User-space doesn't see "orig_rax", but the kernel looks for
 	 * the number of the syscall there.  */
 	poke_reg(tracee, SYSARG_NUM, SYSCALL_AVOIDER);
-#else
-	poke_reg(tracee, SYSARG_NUM, peek_reg(tracee, ORIGINAL, SYSARG_NUM));
 #endif
 
 	tracee->restore_original_regs = false;

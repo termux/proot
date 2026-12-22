@@ -187,8 +187,6 @@ bool finish_syscall_at_enter(Tracee *tracee, int status)
 
 	(void) push_regs_of_skipped_syscall(tracee);
 
-	print_current_regs(tracee, 4, "early sysexit end");
-
 	return true;
 }
 
