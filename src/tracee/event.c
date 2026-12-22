@@ -445,21 +445,25 @@ int event_loop()
 
 		/* As long as shadows are held, wake up periodically to
 		 * re-check them; the tracees concerned may all be
-		 * blocked, in which case no event is ever coming.  The
-		 * timer is disarmed as soon as waitpid(2) returns, so
-		 * SIGALRM cannot interfere with the ptrace helpers that
-		 * do their own waitpid(2).  */
-		shadow_pipes_set_timer(shadow_pipes_held());
+		 * blocked, in which case no event is ever coming.  Once
+		 * waitpid(2) returned, the timer is stopped only if it
+		 * is about to expire: doing so for each event would cost
+		 * two syscalls every time.  */
+		shadow_pipes_start_timer();
 
 		/* Wait for the next tracee's stop. */
 		pid = waitpid(-1, &tracee_status, __WALL);
 		saved_errno = errno;
-		shadow_pipes_set_timer(false);
+		shadow_pipes_defer_timer();
 		errno = saved_errno;
 
 		if (pid < 0) {
 			if (errno == EINTR)
 				continue;
+
+			shadow_pipes_stop_timer();
+			errno = saved_errno;
+
 			if (errno != ECHILD) {
 				note(NULL, ERROR, SYSTEM, "waitpid()");
 				return EXIT_FAILURE;

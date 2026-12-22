@@ -172,7 +172,9 @@ static void sysvipc_shm_send_helper_request(struct SysVIpcShmHelperRequest *requ
 		} else {
 			close(pipe_proot2helper[0]);
 			close(pipe_helper2proot[1]);
-			int nread = read(pipe_helper2proot[0], sysvipc_shm_helper_addr.sun_path, SYSVIPC_SHMHELPER_SOCKET_LEN);
+			/* The helper takes a while to start, the timer of
+			 * the event loop may expire meanwhile.  */
+			int nread = TEMP_FAILURE_RETRY(read(pipe_helper2proot[0], sysvipc_shm_helper_addr.sun_path, SYSVIPC_SHMHELPER_SOCKET_LEN));
 			if (nread != SYSVIPC_SHMHELPER_SOCKET_LEN) {
 				close(pipe_proot2helper[1]);
 				close(pipe_helper2proot[0]);

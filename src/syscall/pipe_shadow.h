@@ -53,11 +53,25 @@ void shadow_pipes_reap(void);
 bool shadow_pipes_held(void);
 
 /**
- * Arm (@enabled) or disarm a one-shot ITIMER_REAL used to interrupt
- * waitpid(2) so shadow_pipes_reap() runs even while every tracee is
- * blocked — a writer blocked on a full pipe generates no ptrace event.
- * The caller must handle SIGALRM without SA_RESTART.
+ * Make sure a one-shot ITIMER_REAL is running if shadows are held, so
+ * that waitpid(2) gets interrupted and shadow_pipes_reap() runs even
+ * while every tracee is blocked — a writer blocked on a full pipe
+ * generates no ptrace event.  Call this right before waitpid(2).  The
+ * caller must handle SIGALRM without SA_RESTART.
  */
-void shadow_pipes_set_timer(bool enabled);
+void shadow_pipes_start_timer(void);
+
+/**
+ * Stop the timer above if it is about to expire.  Call this once
+ * waitpid(2) returned: SIGALRM is meant to interrupt nothing else.  It
+ * still could if the event at hand took unusually long to handle, so
+ * whoever calls a syscall that can be interrupted has to expect it.
+ */
+void shadow_pipes_defer_timer(void);
+
+/**
+ * Stop the timer above for good.
+ */
+void shadow_pipes_stop_timer(void);
 
 #endif /* PIPE_SHADOW_H */
