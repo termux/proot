@@ -799,11 +799,19 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			/* Use the common ptrace flow when
 			 * sysexit has to be handled.  */
 			if ((flags & FILTER_SYSEXIT) != 0 || sysexit_necessary) {
+				bool finished = false;
+
 				if (seccomp_after_ptrace_enter) {
 					tracee->restart_how = PTRACE_SYSCALL;
-					translate_syscall(tracee);
+					if (sysexit_necessary)
+						translate_syscall(tracee);
+					else
+						finished = translate_whole_syscall(tracee);
 				}
-				tracee->restart_how = PTRACE_SYSCALL;
+
+				/* Don't stop at sysexit if it was
+				 * handled right now.  */
+				tracee->restart_how = (finished ? PTRACE_CONT : PTRACE_SYSCALL);
 				break;
 			}
 

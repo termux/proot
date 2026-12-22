@@ -45,6 +45,7 @@ OBJECTS += \
 	syscall/chain.o		\
 	syscall/enter.o		\
 	syscall/exit.o		\
+	syscall/early_exit.o	\
 	syscall/sysnum.o	\
 	syscall/socket.o	\
 	syscall/heap.o		\

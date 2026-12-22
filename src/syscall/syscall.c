@@ -27,6 +27,7 @@
 
 #include "syscall/syscall.h"
 #include "syscall/chain.h"
+#include "syscall/early_exit.h"
 #include "extension/extension.h"
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
@@ -137,7 +138,12 @@ static bool kernel_cancels_voided_syscall(void)
 	return (long) SYSCALL_AVOIDER < 0;
 }
 
-void translate_syscall(Tracee *tracee)
+/**
+ * Translate the current stage of the syscall @tracee is stopped in, and
+ * tell whether this syscall is over.  At the enter stage, that is only
+ * possible if @may_finish_at_enter is true.
+ */
+static bool translate_syscall_stage(Tracee *tracee, bool may_finish_at_enter)
 {
 	const bool is_enter_stage = IS_IN_SYSENTER(tracee);
 	int status;
@@ -147,7 +153,7 @@ void translate_syscall(Tracee *tracee)
 	if (!tracee->regs_fetched_at_stop) {
 		status = fetch_regs(tracee);
 		if (status < 0)
-			return;
+			return false;
 	}
 	tracee->regs_fetched_at_stop = false;
 
@@ -169,7 +175,7 @@ void translate_syscall(Tracee *tracee)
 			tracee->pokedata_workaround_relaunched_syscall = false;
 			tracee->status = 1;
 			tracee->restart_how = PTRACE_SYSCALL;
-			return;
+			return false;
 		}
 #endif
 
@@ -180,6 +186,9 @@ void translate_syscall(Tracee *tracee)
 			save_current_regs(tracee, ORIGINAL);
 			status = translate_syscall_enter(tracee);
 			save_current_regs(tracee, MODIFIED);
+
+			if (may_finish_at_enter && finish_syscall_at_enter(tracee, status))
+				return true;
 		}
 		else {
 			if (tracee->chain.sysnum_workaround_state != SYSNUM_WORKAROUND_PROCESS_REPLACED_CALL) {
@@ -233,7 +242,7 @@ void translate_syscall(Tracee *tracee)
 			tracee->status = 0;
 			poke_reg(tracee, INSTR_POINTER, peek_reg(tracee, CURRENT, INSTR_POINTER) - SYSTRAP_SIZE);
 			push_specific_regs(tracee, false);
-			return;
+			return false;
 		}
 #endif
 
@@ -256,7 +265,7 @@ void translate_syscall(Tracee *tracee)
 		 * by pokedata workaround - ignore.  */
 		if (tracee->pokedata_workaround_relaunched_syscall)
 		{
-			return;
+			return false;
 		}
 #endif
 
@@ -350,4 +359,25 @@ void translate_syscall(Tracee *tracee)
 	}
 	else
 		print_current_regs(tracee, 4, "sysexit end");
+
+	return !is_enter_stage;
+}
+
+/**
+ * Translate the current stage of the syscall @tracee is stopped in.
+ */
+void translate_syscall(Tracee *tracee)
+{
+	(void) translate_syscall_stage(tracee, false);
+}
+
+/**
+ * Translate the enter stage of the syscall @tracee is stopped in, and
+ * its exit stage as well if that's possible right now.  This function
+ * returns false if PRoot still has to wait for the exit stage.  See
+ * finish_syscall_at_enter() for the kind of stop @tracee has to be in.
+ */
+bool translate_whole_syscall(Tracee *tracee)
+{
+	return translate_syscall_stage(tracee, true);
 }

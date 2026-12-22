@@ -432,6 +432,60 @@ void restore_child_regs_after_seccomp(Tracee *child)
 			child->vpid);
 }
 
+#if defined(ARCH_X86_64) || defined(ARCH_ARM64)
+/**
+ * Make the host kernel skip the syscall @tracee is entering, which must
+ * be stopped by seccomp.  This function returns -errno if the kernel
+ * can't do that, 0 otherwise: push_regs_of_skipped_syscall() has to be
+ * called then, before @tracee is restarted.
+ */
+int skip_syscall(Tracee *tracee UNUSED)
+{
+#if defined(ARCH_ARM64)
+	/* This isn't a register for the kernel, and it can't be changed
+	 * on the oldest ones.  */
+	int sysnum = (int) SYSCALL_AVOIDER;
+	struct iovec regs = { .iov_base = &sysnum, .iov_len = sizeof(sysnum) };
+
+	if (ptrace(PTRACE_SETREGSET, tracee->pid, NT_ARM_SYSTEM_CALL, &regs) < 0)
+		return -errno;
+#endif
+	return 0;
+}
+
+/**
+ * Give @tracee the registers it has to return to user-space with, once
+ * skip_syscall() succeeded: the result is the CURRENT one, and the other
+ * registers PRoot may have changed get back the value they had when
+ * @tracee made this syscall.  That includes the syscall number, when
+ * the register it was in is visible from user-space: compilers assume
+ * it is preserved.  This function returns -errno if an error occurred,
+ * 0 otherwise.
+ */
+int push_regs_of_skipped_syscall(Tracee *tracee)
+{
+	Reg reg;
+
+	for (reg = SYSARG_1; reg <= SYSARG_6; reg++) {
+		/* On AArch64, SYSARG_1 is also the result register.  */
+		if (reg_offset[reg] != reg_offset[SYSARG_RESULT])
+			poke_reg(tracee, reg, peek_reg(tracee, ORIGINAL, reg));
+	}
+	poke_reg(tracee, STACK_POINTER, peek_reg(tracee, ORIGINAL, STACK_POINTER));
+
+#if defined(ARCH_X86_64)
+	/* User-space doesn't see "orig_rax", but the kernel looks for
+	 * the number of the syscall there.  */
+	poke_reg(tracee, SYSARG_NUM, SYSCALL_AVOIDER);
+#else
+	poke_reg(tracee, SYSARG_NUM, peek_reg(tracee, ORIGINAL, SYSARG_NUM));
+#endif
+
+	tracee->restore_original_regs = false;
+	return push_specific_regs(tracee, false);
+}
+#endif
+
 word_t get_systrap_size(Tracee *tracee) {
 #if defined(ARCH_ARM_EABI)
 	/* On ARM thumb mode systrap size is 2 */
