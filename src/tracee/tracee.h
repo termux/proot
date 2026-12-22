@@ -32,6 +32,7 @@
 #include <stdint.h>    /* *int*_t, */
 
 #include "arch.h" /* word_t, user_regs_struct, HAS_POKEDATA_WORKAROUND */
+#include "attribute.h"
 #include "compat.h"
 
 typedef enum {
@@ -453,6 +454,7 @@ extern Tracee *get_stopped_ptracee(const Tracee *ptracer, pid_t pid,
 extern bool has_ptracees(const Tracee *ptracer, pid_t pid, word_t wait_options);
 extern int new_child(Tracee *parent, word_t clone_flags);
 extern int unshare_fs(Tracee *tracee, bool new_mount_ns);
+extern bool read_proc_status_field(pid_t pid, const char *format, ...) FORMAT(scanf, 2, 3);
 extern int read_proc_status_ids(pid_t pid, pid_t *tgid, pid_t *ppid, pid_t *tracer);
 extern Tracee *get_execve_tracee(Tracee *leader);
 extern void resolve_pending_child(Tracee *parent);

@@ -23,6 +23,7 @@
 #include <sched.h>      /* CLONE_*,  */
 #include <sys/types.h>  /* pid_t, size_t, */
 #include <stdio.h>      /* fopen(3), fgets(3), sscanf(3), */
+#include <stdarg.h>     /* va_*, */
 #include <unistd.h>     /* getpid(2), */
 #include <stdlib.h>     /* NULL, */
 #include <assert.h>     /* assert(3), */
@@ -453,18 +454,71 @@ Tracee *get_execve_tracee(Tracee *leader)
 }
 
 /**
+ * Read a field of /proc/@pid/status, according to the given scanf(3)
+ * @format: "State: %c" for instance.  This function returns false if
+ * this field can't be read.
+ */
+bool read_proc_status_field(pid_t pid, const char *format, ...)
+{
+	char path[64];
+	char line[128];
+	bool found = false;
+	va_list args;
+	FILE *file;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	file = fopen(path, "r");
+	if (file == NULL)
+		return false;
+
+	while (!found && fgets(line, sizeof(line), file) != NULL) {
+		va_start(args, format);
+		found = (vsscanf(line, format, args) == 1);
+		va_end(args);
+	}
+	fclose(file);
+
+	return found;
+}
+
+/**
+ * Tell whether the process @pid is dead, even if its parent hasn't
+ * waited for it yet.
+ */
+static bool is_dead(pid_t pid)
+{
+	char state;
+
+	if (read_proc_status_field(pid, "State: %c", &state))
+		return (state == 'Z' || state == 'X' || state == 'x');
+
+	/* Either this process doesn't exist anymore or there's no /proc,
+	 * where a zombie can't be told from a living process.  */
+	return (kill(pid, 0) < 0 && errno == ESRCH);
+}
+
+/**
  * Tell whether PRoot is still the tracer of its new child @pid.  A
  * child can be killed before PRoot gets the event of the fork-like
  * syscall which created it, then its death can be reported first.
  * PRoot isn't its tracer anymore once that's done.
+ *
+ * The kernel may say so of a child that is still alive.  This is the
+ * case of every child when PRoot runs inside another PRoot: their
+ * tracer is the outer one actually, which emulates ptrace(2) and
+ * wait4(2) for the nested one, but not waitid(2).  This is also the
+ * case of threads before Linux 4.7, where waitid(2) refuses __WALL.
+ * Hence only a dead child is given up: nobody would ever restart one
+ * that is alive, whereas an entry that is never freed is almost
+ * harmless.
  */
 static bool is_still_traced(pid_t pid)
 {
 	siginfo_t info;
 	int status;
 
-	status = waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT | __WALL);
-	return (status == 0 || errno != ECHILD);
+	status = waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT);
+	return (status == 0 || errno != ECHILD || !is_dead(pid));
 }
 
 static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid);
@@ -616,6 +670,21 @@ void adopt_held_children(void)
 }
 
 /**
+ * Tell whether the process whose tracer is @tracer, according to the
+ * kernel, is traced by PRoot.  When PRoot runs inside another PRoot,
+ * the outer one is the tracer of the nested one and of its tracees.
+ */
+static bool is_own_tracer(pid_t tracer)
+{
+	pid_t outer;
+
+	return (tracer == getpid()
+		|| (tracer != 0
+		    && read_proc_status_field(getpid(), "TracerPid: %d", &outer)
+		    && tracer == outer));
+}
+
+/**
  * Register the child @parent created with a fork-like syscall that was
  * reported without the new child's PID (see new_child()), now that
  * @parent is at the exit stage of a syscall.  If that syscall is the
@@ -653,7 +722,7 @@ void resolve_pending_child(Tracee *parent)
 	 * before tracking it (and killing it on exit).  */
 	if (pid <= 0
 	    || read_proc_status_ids(pid, &tgid, &ppid, &tracer) < 0
-	    || tracer != getpid()) {
+	    || !is_own_tracer(tracer)) {
 		note(parent, WARNING, INTERNAL,
 			"vpid %" PRIu64 ": can't find the child of a fork reported without its pid",
 			parent->vpid);

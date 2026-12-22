@@ -25,7 +25,6 @@
 #include <assert.h>     /* assert(3), */
 #include <stdbool.h>    /* bool, true, false, */
 #include <stdint.h>     /* uint64_t, */
-#include <stdio.h>      /* fopen(3), fgets(3), sscanf(3), snprintf(3), */
 #include <inttypes.h>   /* SCNx64, */
 #include <signal.h>     /* SIG*, */
 #include <talloc.h>     /* talloc*, */
@@ -307,23 +306,10 @@ int translate_wait_exit(Tracee *ptracer)
  */
 static bool is_ignoring_signal(pid_t pid, int signal)
 {
-	uint64_t ignored = 0;
-	char path[64];
-	char line[128];
-	FILE *file;
+	uint64_t ignored;
 
-	snprintf(path, sizeof(path), "/proc/%d/status", pid);
-	file = fopen(path, "r");
-	if (file == NULL)
-		return false;
-
-	while (fgets(line, sizeof(line), file) != NULL) {
-		if (sscanf(line, "SigIgn: %" SCNx64, &ignored) == 1)
-			break;
-	}
-	fclose(file);
-
-	return ((ignored >> (signal - 1)) & 1) != 0;
+	return (read_proc_status_field(pid, "SigIgn: %" SCNx64, &ignored)
+		&& ((ignored >> (signal - 1)) & 1) != 0);
 }
 
 /**
