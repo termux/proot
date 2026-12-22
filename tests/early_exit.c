@@ -129,6 +129,92 @@ static void working_directory(void)
 	CALL("chdir, read-only path", SYS_chdir, read_only, 0, 0, 0);
 }
 
+/* The arguments of readlinkat(2), 32-bit systems may not have
+ * readlink(2) either.  */
+static void check_readlink(const char *what, int fd, const char *path, int size)
+{
+	static char content[PATH_MAX + 1];
+	long result;
+
+	memset(content, 'x', sizeof(content));
+	result = call(what, SYS_readlinkat, fd, (long) path, (long) content, size);
+	show(what, result);
+	if (result >= 0 && result < PATH_MAX - 1) {
+		/* The character that follows has to be there still, but
+		 * PRoot ends the absolute paths it translates.  */
+		content[result + (content[0] == '/' ? 0 : 1)] = '\0';
+		printf("  %s\n", content);
+	}
+#ifdef SYS_readlink
+	if (fd == AT_FDCWD) {
+		static char content2[PATH_MAX + 1];
+
+		memset(content2, 'x', sizeof(content2));
+		if (call(what, SYS_readlink, (long) path, (long) content2, size, 0) != result
+		    || (result > 0 && memcmp(content, content2, result) != 0))
+			printf("%s: NOT THE SAME WITH READLINK\n", what);
+	}
+#endif
+}
+
+static void links(void)
+{
+	char path[PATH_MAX];
+	char *read_only;
+	int fd, dir, itself;
+
+	mkdir("directory", 0755);
+	close(open("target", O_CREAT | O_WRONLY, 0644));
+	show("symlink", symlink("target", "link"));
+	show("symlink", symlink("/dev/null", "absolute"));
+	show("symlink", symlink("loop", "loop"));
+	show("symlink", symlink("directory", "directory-link"));
+	show("symlink", symlink("12345", "digits"));
+
+	check_readlink("readlink", AT_FDCWD, "link", PATH_MAX);
+	check_readlink("readlink, absolute link", AT_FDCWD, "absolute", PATH_MAX);
+	check_readlink("readlink, loop", AT_FDCWD, "loop", PATH_MAX);
+	check_readlink("readlink, digits", AT_FDCWD, "digits", PATH_MAX);
+	check_readlink("readlink, through a link", AT_FDCWD, "directory-link/../link", PATH_MAX);
+	check_readlink("readlink, larger buffer", AT_FDCWD, "link", 7);
+	check_readlink("readlink, exact buffer", AT_FDCWD, "link", 6);
+	check_readlink("readlink, small buffer", AT_FDCWD, "link", 3);
+	check_readlink("readlink, no buffer", AT_FDCWD, "link", 0);
+	check_readlink("readlink, negative size", AT_FDCWD, "link", -1);
+	check_readlink("readlink, file", AT_FDCWD, "target", PATH_MAX);
+	check_readlink("readlink, directory", AT_FDCWD, "directory", PATH_MAX);
+	check_readlink("readlink, link/", AT_FDCWD, "directory-link/", PATH_MAX);
+	check_readlink("readlink, no file", AT_FDCWD, "missing", PATH_MAX);
+	check_readlink("readlink, file/file", AT_FDCWD, "target/file", PATH_MAX);
+	check_readlink("readlink, empty path", AT_FDCWD, "", PATH_MAX);
+	check_readlink("readlink, bad path", AT_FDCWD, BAD_POINTER, PATH_MAX);
+
+	read_only = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CALL("readlink, bad buffer", SYS_readlinkat, AT_FDCWD, "link", BAD_POINTER, 100);
+	CALL("readlink, bad buffer, file", SYS_readlinkat, AT_FDCWD, "target", BAD_POINTER, 100);
+	CALL("readlink, read-only memory", SYS_readlinkat, AT_FDCWD, "link", read_only, 100);
+
+	fd = open("target", O_RDONLY);
+	dir = open("directory", O_RDONLY | O_DIRECTORY);
+	itself = open("link", O_PATH | O_NOFOLLOW);
+	check_readlink("readlinkat", dir, "../link", PATH_MAX);
+	check_readlink("readlinkat, no directory", fd, "link", PATH_MAX);
+	check_readlink("readlinkat, bad descriptor", 999, "link", PATH_MAX);
+	check_readlink("readlinkat, link itself", itself, "", PATH_MAX);
+
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	check_readlink("readlink, /proc/self/fd", AT_FDCWD, path, PATH_MAX);
+	check_readlink("readlink, /proc/self/exe", AT_FDCWD, "/proc/self/exe", PATH_MAX);
+
+	memset(path, 0, sizeof(path));
+	call("readlink, /proc/self", SYS_readlinkat, AT_FDCWD, (long) "/proc/self", (long) path, 100);
+	printf("readlink, /proc/self: %s process\n", atoi(path) == getpid() ? "same" : "OTHER");
+
+	close(fd);
+	close(dir);
+	close(itself);
+}
+
 /* The kernel fills in this structure.  */
 typedef struct stat64 Stat;
 
@@ -401,6 +487,7 @@ int main(int argc, char *argv[])
 	}
 	else {
 		working_directory();
+		links();
 		heap();
 		system_name();
 	}

@@ -25,13 +25,14 @@
 #include <sys/syscall.h>      /* SYS_*, */
 #include <sys/uio.h>          /* process_vm_writev(2), */
 #include <sys/utsname.h>      /* uname(2), */
+#include <ctype.h>            /* isdigit(3), */
 #include <errno.h>            /* errno, E*, */
 #include <limits.h>           /* PATH_MAX, */
 #include <stdbool.h>          /* bool, */
 #include <stdint.h>           /* uint64_t, */
 #include <stdio.h>            /* snprintf(3), */
 #include <string.h>           /* strncmp(3), */
-#include <unistd.h>           /* syscall(2), getres*id(2), */
+#include <unistd.h>           /* syscall(2), getres*id(2), readlink(2), */
 #include <talloc.h>           /* talloc_*, */
 
 #include "build.h"            /* HAVE_PROCESS_VM, */
@@ -175,6 +176,47 @@ static bool make_fstat_for(const Tracee *tracee, int fd, word_t address, word_t 
 }
 
 /**
+ * Make readlink(2) on the host @path in place of @tracee, @address is
+ * where it expects the content of the link, @size bytes at most.  See
+ * make_syscall_for() about @result and the returned value.
+ */
+static bool make_readlink_for(const Tracee *tracee, const char *path,
+			word_t address, int size, word_t *result)
+{
+	char referee[PATH_MAX];
+	ssize_t length;
+
+	/* The kernel has to report bad sizes.  */
+	if (size <= 0)
+		return false;
+
+	length = readlink(path, referee, sizeof(referee));
+	if (length < 0) {
+		/* See make_stat_for().  */
+		if (errno != EINVAL && errno != ENOENT && errno != ENOTDIR)
+			return false;
+
+		*result = (word_t) -errno;
+		return true;
+	}
+
+	/* This may be "self" or "thread-self" in a procfs which isn't
+	 * mounted on "/proc": they lead to the process that asks.  */
+	if (length == 0 || isdigit((unsigned char) referee[0]))
+		return false;
+
+	if (length > size)
+		length = size;
+
+	/* The kernel has to report bad addresses.  */
+	if (!write_result(tracee, address, referee, length))
+		return false;
+
+	*result = length;
+	return true;
+}
+
+/**
  * Make the syscall @tracee is entering in its place, and put its result
  * in @result.  Its arguments are translated already.  This function
  * returns false if the tracee has to make it, because the result might
@@ -220,6 +262,18 @@ static bool make_syscall_for(const Tracee *tracee, word_t *result)
 			&& make_stat_for(tracee, path, flags,
 					 peek_reg(tracee, CURRENT, SYSARG_3), result);
 	}
+
+	case PR_readlink:
+		return is_unprivileged()
+			&& get_translated_path(tracee, path, SYSARG_1)
+			&& make_readlink_for(tracee, path, peek_reg(tracee, CURRENT, SYSARG_2),
+					     peek_reg(tracee, CURRENT, SYSARG_3), result);
+
+	case PR_readlinkat:
+		return is_unprivileged()
+			&& get_translated_path(tracee, path, SYSARG_2)
+			&& make_readlink_for(tracee, path, peek_reg(tracee, CURRENT, SYSARG_3),
+					     peek_reg(tracee, CURRENT, SYSARG_4), result);
 
 	case PR_uname: {
 		struct utsname utsname;
@@ -285,6 +339,8 @@ bool finish_syscall_at_enter(Tracee *tracee, int status)
 	case PR_getcwd:
 	case PR_lstat:
 	case PR_newfstatat:
+	case PR_readlink:
+	case PR_readlinkat:
 	case PR_stat:
 	case PR_uname:
 		break;
