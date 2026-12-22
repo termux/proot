@@ -79,6 +79,67 @@ static const char *stringify_event(int event)
 }
 
 /**
+ * Forget the dead ptracees of @ptracer that the kernel has forgotten.
+ *
+ * The death of a ptracee is remembered in PTRACER.zombies until its
+ * ptracer waits for it.  When the ptracer is its parent too, the kernel
+ * also remembers it, as a zombie process, and it is the kernel that
+ * reports this death, see update_wait_status().  The ptracer may ask
+ * the kernel for it without PRoot being involved though: wait4(2) for
+ * the PID of this process or for its group, waitid(2), wait4(2) from
+ * another thread, ...  What PRoot remembers is outdated then, and must
+ * not be used to answer a later wait4(2).
+ */
+static void forget_reaped_ptracees(Tracee *ptracer)
+{
+	Tracee *ptracee;
+	Tracee *next;
+
+	/* Items can't be deleted when using LIST_FOREACH.  */
+	for (ptracee = LIST_FIRST(&PTRACER.zombies); ptracee != NULL; ptracee = next) {
+		next = LIST_NEXT(ptracee, link);
+
+		/* PRoot is the only one to report the death of the
+		 * processes that aren't children of their ptracer.  */
+		if (ptracee->parent != ptracer)
+			continue;
+
+		/* A zombie process still exists, whereas a living one
+		 * is another process that was given the same PID.  */
+		if (   kill(ptracee->pid, 0) == 0
+		    && get_tracee(ptracer, ptracee->pid, false) == NULL)
+			continue;
+
+		detach_from_ptracer(ptracee);
+		TALLOC_FREE(ptracee);
+	}
+}
+
+/**
+ * Tell whether PRoot has to report the events of the process @pid to
+ * @ptracer, which waits for it with the given @wait_options.
+ */
+static bool is_emulated_ptracee(const Tracee *ptracer, pid_t pid, word_t wait_options)
+{
+	const Tracee *ptracee;
+
+	ptracee = get_tracee(ptracer, pid, false);
+	if (ptracee != NULL)
+		return (PTRACEE.ptracer == ptracer);
+
+	/* It may be dead already, the kernel reports only the death of
+	 * the children of @ptracer.  */
+	LIST_FOREACH(ptracee, &PTRACER.zombies, link) {
+		if (   ptracee->pid == pid
+		    && ptracee->parent != ptracer
+		    && EXPECTED_WAIT_CLONE(wait_options, ptracee))
+			return true;
+	}
+
+	return false;
+}
+
+/**
  * Translate the wait syscall made by @ptracer into a "void" syscall
  * if the expected pid is one of its ptracees, in order to emulate the
  * ptrace mechanism within PRoot.  This function returns -errno if an
@@ -86,10 +147,11 @@ static const char *stringify_event(int event)
  */
 int translate_wait_enter(Tracee *ptracer)
 {
-	Tracee *ptracee;
 	pid_t pid;
 
 	PTRACER.waits_in = WAITS_IN_KERNEL;
+
+	forget_reaped_ptracees(ptracer);
 
 	/* Don't emulate the ptrace mechanism if it's not a ptracer.  */
 	if (PTRACER.nb_ptracees == 0)
@@ -98,11 +160,8 @@ int translate_wait_enter(Tracee *ptracer)
 	/* Don't emulate the ptrace mechanism if the requested pid is
 	 * not a ptracee.  */
 	pid = (pid_t) peek_reg(ptracer, ORIGINAL, SYSARG_1);
-	if (pid != -1) {
-		ptracee = get_tracee(ptracer, pid, false);
-		if (ptracee == NULL || PTRACEE.ptracer != ptracer)
-			return 0;
-	}
+	if (pid != -1 && !is_emulated_ptracee(ptracer, pid, peek_reg(ptracer, ORIGINAL, SYSARG_3)))
+		return 0;
 
 	/* This syscall is canceled at the enter stage in order to be
 	 * handled at the exit stage.  */
@@ -136,8 +195,20 @@ static int update_wait_status(Tracee *ptracer, Tracee *ptracee)
 		 * (towards its parent, ie. the ptracer).  This will
 		 * ensure its exit status is collected from a kernel
 		 * point-of-view (ie. it doesn't stay a zombie
-		 * forever).  */
-		restart_original_syscall(ptracer);
+		 * forever).
+		 *
+		 * The wait is restarted for this very process, that PRoot
+		 * is about to forget: the kernel could report the death
+		 * of another child instead.  __WALL is needed for a
+		 * process created by clone(2) without SIGCHLD.  */
+		(void) register_chained_syscall(ptracer,
+				get_sysnum(ptracer, ORIGINAL),
+				ptracee->pid,
+				peek_reg(ptracer, ORIGINAL, SYSARG_2),
+				peek_reg(ptracer, ORIGINAL, SYSARG_3) | __WALL,
+				peek_reg(ptracer, ORIGINAL, SYSARG_4),
+				peek_reg(ptracer, ORIGINAL, SYSARG_5),
+				peek_reg(ptracer, ORIGINAL, SYSARG_6));
 
 		/* Detach this ptracee from its ptracer, PRoot doesn't
 		 * have anything else to emulate.  */

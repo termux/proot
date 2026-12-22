@@ -111,6 +111,10 @@ check-test-7e1d4c2a.c: test-7e1d4c2a
 	$(call check_c,$<,$(PROOT) ./$<)
 	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
 
+check-test-2d84c6b1.c: test-2d84c6b1
+	$(call check_c,$<,$(PROOT) ./$<)
+	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
+
 # Without -0, chroot(2) is permitted to root only.
 check-test-4c9e2b17.c: test-4c9e2b17
 	$(call check_c,$<,$(PROOT) -0 -b /proc ./$< -0)
@@ -279,6 +283,9 @@ test-f6b33793: test-f6b33793.c
 
 test-7e1d4c2a: test-7e1d4c2a.c
 	$(Q)$(CC) $< -pthread -o $@ $(silently) || true
+
+test-2d84c6b1: test-2d84c6b1.c
+	$(Q)$(CC) $< -o $@ $(silently) || true
 
 test-4c9e2b17: test-4c9e2b17.c
 	$(Q)$(CC) $< -o $@ $(silently) || true
