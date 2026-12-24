@@ -187,6 +187,8 @@ int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 		}
 		state.statx_buf.stx_rdev_major = major(stat_buf.st_rdev);
 		state.statx_buf.stx_rdev_minor = minor(stat_buf.st_rdev);
+		state.statx_buf.stx_dev_major = major(stat_buf.st_dev);
+		state.statx_buf.stx_dev_minor = minor(stat_buf.st_dev);
 		state.updated_stats = true;
 	} else {
 		status = read_data(tracee, &state.statx_buf, peek_reg(tracee, ORIGINAL, SYSARG_5), sizeof(struct statx));

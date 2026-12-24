@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 /* The C library may be too old for them.  */
@@ -67,14 +68,39 @@ static int block_statx(unsigned int action, char *argv[])
 	return 1;
 }
 
+/* The device @fd is on.  The C library may use statx(2) for this, but the
+ * syscall below doesn't: "st_dev" is always the first field, in 64 bits.  */
+static unsigned long long get_device(int fd)
+{
+	unsigned long long stats[32] = { 0 };
+
+#if defined(__LP64__)
+	syscall(SYS_fstat, fd, stats);
+#else
+	syscall(SYS_fstat64, fd, stats);
+#endif
+	return stats[0];
+}
+
 static void check_statx(const char *what, int fd, const char *path)
 {
-	/* This is a struct statx, "stx_size" is at offset 40.  */
+	/* This is a struct statx, "stx_size" is at offset 40 and
+	 * "stx_dev_major" at offset 136.  */
 	unsigned long long stats[32] = { 0 };
+	const unsigned long long device = get_device(fd);
+	unsigned int numbers[2];
 
 	errno = 0;
 	if (syscall(MY_SYS_statx, fd, path, AT_EMPTY_PATH, 0x7ff, stats) != 0 || stats[5] != SIZE) {
 		printf("statx, %s: %s, size %llu\n", what, strerror(errno), stats[5]);
+		failed = 1;
+		return;
+	}
+
+	memcpy(numbers, &stats[17], sizeof(numbers));
+	if (numbers[0] != major(device) || numbers[1] != minor(device)) {
+		printf("statx, %s: device %u:%u instead of %u:%u\n", what, numbers[0], numbers[1],
+			(unsigned int) major(device), (unsigned int) minor(device));
 		failed = 1;
 	}
 }

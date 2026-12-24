@@ -9,6 +9,9 @@ fi
 # had replaced the descriptor on ARM, so the second one was about
 # descriptor 0, and the number of the syscall on x86, so it ended with
 # ENOSYS.
+#
+# The emulated statx(2) also said that all the files were on device 0, so
+# programs could take two files for the same one.
 
 DIR=${TMPDIR:?}/$(mcookie)
 SCRIPT_DIR=$(dirname "$0")
