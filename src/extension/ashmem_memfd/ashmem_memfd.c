@@ -217,6 +217,7 @@ static void ashmem_memfd_handle_syscall(Extension *extension) {
 		ashmem_memfd_handle_stat(extension, tracee, peek_reg(tracee, CURRENT, SYSARG_1), SYSARG_2);
 		break;
 	case PR_fstatat64:
+	case PR_newfstatat:
 	{
 		int fd = peek_reg(tracee, CURRENT, SYSARG_1);
 		if (

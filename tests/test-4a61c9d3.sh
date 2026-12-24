@@ -12,7 +12,8 @@ fi
 #
 # The same happened to any program that uses statx(2), as the 32-bit glibc
 # does for its fstat(3).  PRoot emulates this syscall where the policy of
-# Android, or the kernel, doesn't have it.
+# Android, or the kernel, doesn't have it.  On x86_64, it also happened with
+# newfstatat(2), that some versions of glibc use for fstat(3).
 
 DIR=${TMPDIR:?}/$(mcookie)
 SCRIPT_DIR=$(dirname "$0")

@@ -205,6 +205,10 @@ static void check_size(long long expected)
 	check_stat("fstat64", syscall(SYS_fstat64, fd, stats), stats,
 		OFFSETOF_SIZE_64, SIZEOF_STAT_64, expected);
 #endif
+#if defined(SYS_newfstatat) && defined(__LP64__)
+	check_stat("newfstatat", syscall(SYS_newfstatat, fd, "", stats, AT_EMPTY_PATH), stats,
+		OFFSETOF_SIZE, SIZEOF_STAT, expected);
+#endif
 #if defined(SYS_fstatat64) && !defined(__LP64__)
 	check_stat("fstatat64", syscall(SYS_fstatat64, fd, "", stats, AT_EMPTY_PATH), stats,
 		OFFSETOF_SIZE_64, SIZEOF_STAT_64, expected);
