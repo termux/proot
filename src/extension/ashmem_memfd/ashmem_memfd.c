@@ -138,7 +138,14 @@ static void ashmem_memfd_handle_syscall(Extension *extension) {
 			set_sysnum(tracee, PR_ioctl);
 			poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_2));
 			poke_reg(tracee, SYSARG_2, ASHMEM_SET_SIZE);
+
+			/* The tracee expects to find its registers as
+			 * they were, only the exit stage restores the
+			 * two that were just replaced.  */
+			tracee->sysexit_pending = true;
+			tracee->restart_how = PTRACE_SYSCALL;
 		}
+		break;
 	}
 	case PR_fstat:
 		ashmem_memfd_handle_stat(extension, tracee, peek_reg(tracee, CURRENT, SYSARG_1), SYSARG_2);
