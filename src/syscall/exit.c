@@ -45,6 +45,7 @@
 #include "tracee/mem.h"
 #include "tracee/abi.h"
 #include "tracee/seccomp.h"
+#include "tracee/event.h"
 #include "tracee/statx.h"
 #include "path/path.h"
 #include "ptrace/ptrace.h"
@@ -447,11 +448,19 @@ void translate_syscall_exit(Tracee *tracee)
 			.pid = 0, .fd = -1, .host_path = referee, .substituted = false,
 		};
 
+		/* Before Linux 3.7, a process lost its "/proc/<PID>/exe"
+		 * as soon as nothing of this file was mapped anymore.
+		 * This happens to the tracees of a nested PRoot: its
+		 * loader is mapped over the one of this PRoot, which is
+		 * the file the kernel executed.  */
+		const bool may_have_lost_exe = (int) syscall_result == -ENOENT
+						&& is_kernel_older_than(3, 7);
+
 		/* Error reported by the kernel.  */
-		if ((int) syscall_result < 0)
+		if ((int) syscall_result < 0 && !may_have_lost_exe)
 			goto end;
 
-		old_size = syscall_result;
+		old_size = may_have_lost_exe ? 0 : syscall_result;
 
 		if (syscall_number == PR_readlink) {
 			output   = peek_reg(tracee, ORIGINAL, SYSARG_2);
@@ -489,7 +498,24 @@ void translate_syscall_exit(Tracee *tracee)
 			break;
 		}
 
-		if (status == 1) {
+		if (may_have_lost_exe) {
+			const Tracee *known_tracee;
+			int exe_pid;
+			int length = 0;
+
+			if (   sscanf(referer, "/proc/%d/exe%n", &exe_pid, &length) != 1
+			    || length == 0 || referer[length] != '\0')
+				goto end;
+
+			known_tracee = get_tracee(tracee, exe_pid, false);
+			if (known_tracee == NULL || known_tracee->exe == NULL
+			    || strlen(known_tracee->exe) >= sizeof(referee))
+				goto end;
+
+			/* As detranslate_path() does below for this link.  */
+			strcpy(referee, known_tracee->exe);
+		}
+		else if (status == 1) {
 			/* Empty path was passed (""),
 			 * indicating that path is pointed to by fd passed in first argument */
 			word_t dirfd = peek_reg(tracee, ORIGINAL, SYSARG_1);
