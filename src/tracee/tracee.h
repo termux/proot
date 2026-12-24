@@ -192,6 +192,14 @@ typedef struct tracee {
 		/* True if SIGCHLD is enough to wake it up.  */
 		bool is_woken_by_sigchld;
 
+		/* The kernel is asked too when it waits for any child:
+		 * PRoot knows nothing about the ones it doesn't trace.  */
+		bool is_kernel_asked;
+
+		/* The kernel has just answered that it has no child, ie.
+		 * that it can't sleep in this wait(2).  */
+		bool is_childless;
+
 		enum {
 			DOESNT_WAIT = 0,
 			WAITS_IN_KERNEL,

@@ -195,8 +195,13 @@ static bool is_interrupted_by_sigchld(const Tracee *tracee)
  */
 int translate_wait_enter(Tracee *ptracer)
 {
+	bool is_childless;
+	bool has_to_wait;
 	word_t options;
 	pid_t pid;
+
+	is_childless = PTRACER.is_childless;
+	PTRACER.is_childless = false;
 
 	PTRACER.waits_in = WAITS_IN_KERNEL;
 
@@ -215,26 +220,39 @@ int translate_wait_enter(Tracee *ptracer)
 
 	PTRACER.waits_in = WAITS_IN_PROOT;
 
-	/* This syscall is canceled at the enter stage in order to be
-	 * handled at the exit stage.  */
-	if (   (options & WNOHANG) != 0
-	    || get_stopped_ptracee(ptracer, pid, true, options) != NULL) {
-		set_sysnum(ptracer, PR_void);
+	has_to_wait = (   (options & WNOHANG) == 0
+		       && get_stopped_ptracee(ptracer, pid, true, options) == NULL);
+
+	/* Only the kernel can report the children of @ptracer that aren't
+	 * its ptracees.  So let it answer first, as it does natively: this
+	 * syscall is made as is, except that it must not last if there's
+	 * something to report already.  */
+	PTRACER.is_kernel_asked = (pid == -1 && !is_childless);
+
+	/* Otherwise, this syscall is canceled at the enter stage in order
+	 * to be handled at the exit stage.  */
+	if (!has_to_wait) {
+		if (PTRACER.is_kernel_asked)
+			poke_reg(ptracer, SYSARG_3, options | WNOHANG);
+		else
+			set_sysnum(ptracer, PR_void);
 		return 0;
 	}
 
 	/* This ptracer has to wait, but PRoot must not keep it stopped
 	 * meanwhile: the kernel delivers no signal to a stopped process,
 	 * and doesn't tell PRoot about them.  Even SIGKILL needs PRoot to
-	 * restart this process.  So make it sleep in the kernel, without
-	 * a timeout or a file descriptor to poll, ie. until a signal
-	 * interrupts it.  The first argument isn't used then, but the
-	 * original one is needed to restart this syscall, see
-	 * go_on_waiting().  */
-	set_sysnum(ptracer, PR_ppoll);
-	poke_reg(ptracer, SYSARG_2, 0);
-	poke_reg(ptracer, SYSARG_3, 0);
-	poke_reg(ptracer, SYSARG_4, 0);
+	 * restart this process.  So it has to sleep in the kernel until a
+	 * signal interrupts it.  If this isn't in the wait(2) it asked for,
+	 * make it poll without a timeout or a file descriptor.  The first
+	 * argument isn't used then, but the original one is needed to
+	 * restart this syscall, see go_on_waiting().  */
+	if (!PTRACER.is_kernel_asked) {
+		set_sysnum(ptracer, PR_ppoll);
+		poke_reg(ptracer, SYSARG_2, 0);
+		poke_reg(ptracer, SYSARG_3, 0);
+		poke_reg(ptracer, SYSARG_4, 0);
+	}
 
 	PTRACER.wait_pid = pid;
 	PTRACER.wait_options = options;
@@ -363,6 +381,67 @@ static int update_wait_status(Tracee *ptracer, Tracee *ptracee)
 }
 
 /**
+ * Make @ptracer do the same wait again, from its enter stage.  This
+ * function returns the value its result register needs for that.
+ */
+static int wait_again(Tracee *ptracer)
+{
+	RegVersion version = (ptracer->restore_original_regs_after_seccomp_event
+			? ORIGINAL_SECCOMP_REWRITE : ORIGINAL);
+
+	/* Move the instruction pointer back to the original trap, and
+	 * restore the only register that isn't restored with others at
+	 * the end of the exit stage.  */
+	poke_reg(ptracer, INSTR_POINTER, peek_reg(ptracer, CURRENT, INSTR_POINTER)
+					- get_systrap_size(ptracer));
+
+	return peek_reg(ptracer, version,
+			SYSTRAP_NUM == SYSARG_RESULT ? SYSARG_NUM : SYSARG_1);
+}
+
+/**
+ * Tell whether the kernel has just reported to @ptracer that its ptracee
+ * @pid is stopped.  This is what the parent of a process that isn't
+ * traced is told with WUNTRACED, whereas PRoot reports the stops of the
+ * ptracees.
+ */
+static bool is_stop_of_ptracee(Tracee *ptracer, pid_t pid)
+{
+	const Tracee *ptracee;
+	word_t address;
+	int status;
+
+	/* The dead ones aren't in the list of tracees anymore.  */
+	ptracee = get_tracee(ptracer, pid, false);
+	if (ptracee == NULL || PTRACEE.ptracer != ptracer)
+		return false;
+
+	address = peek_reg(ptracer, ORIGINAL, SYSARG_2);
+	if (address == 0)
+		return (peek_reg(ptracer, ORIGINAL, SYSARG_3) & WUNTRACED) != 0;
+
+	status = peek_int32(ptracer, address);
+	return (errno == 0 && WIFSTOPPED(status));
+}
+
+/**
+ * Forget the death of the ptracee @pid, the kernel has just reported it
+ * to @ptracer.
+ */
+static void forget_reported_ptracee(Tracee *ptracer, pid_t pid)
+{
+	Tracee *ptracee;
+
+	LIST_FOREACH(ptracee, &PTRACER.zombies, link) {
+		if (ptracee->pid == pid) {
+			detach_from_ptracer(ptracee);
+			TALLOC_FREE(ptracee);
+			return;
+		}
+	}
+}
+
+/**
  * Make @ptracer wait again since there's nothing to report to it yet.
  * This function returns the value its result register needs for that.
  */
@@ -371,19 +450,22 @@ static int go_on_waiting(Tracee *ptracer)
 	int status;
 
 	/* It isn't back from its sleep: there was something to report at
-	 * the enter stage, but the ptracee was killed in the meantime.
-	 * Move the instruction pointer back to the original trap, and
-	 * restore the only register that isn't restored with others at
-	 * the end of the exit stage.  */
-	if (is_voided_syscall(ptracer, MODIFIED)) {
-		RegVersion version = (ptracer->restore_original_regs_after_seccomp_event
-				? ORIGINAL_SECCOMP_REWRITE : ORIGINAL);
+	 * the enter stage, but the ptracee was killed in the meantime.  */
+	if (is_voided_syscall(ptracer, MODIFIED))
+		return wait_again(ptracer);
 
-		poke_reg(ptracer, INSTR_POINTER, peek_reg(ptracer, CURRENT, INSTR_POINTER)
-						- get_systrap_size(ptracer));
+	if (PTRACER.is_kernel_asked) {
+		status = (int) peek_reg(ptracer, CURRENT, SYSARG_RESULT);
 
-		return peek_reg(ptracer, version,
-				SYSTRAP_NUM == SYSARG_RESULT ? SYSARG_NUM : SYSARG_1);
+		/* A signal has interrupted it, the kernel does the rest:
+		 * see below.  */
+		if (status == -ERESTARTSYS)
+			return status;
+
+		/* The kernel doesn't wait for the ptracees that aren't
+		 * children of @ptracer, PRoot has to do it.  */
+		PTRACER.is_childless = (status == -ECHILD);
+		return wait_again(ptracer);
 	}
 
 	/* A signal has interrupted its sleep.  Recent kernels report
@@ -426,6 +508,22 @@ int translate_wait_exit(Tracee *ptracer)
 
 	pid = (pid_t) peek_reg(ptracer, ORIGINAL, SYSARG_1);
 	options = peek_reg(ptracer, ORIGINAL, SYSARG_3);
+
+	if (PTRACER.is_kernel_asked) {
+		status = (int) peek_reg(ptracer, CURRENT, SYSARG_RESULT);
+
+		if (status > 0) {
+			if (is_stop_of_ptracee(ptracer, status))
+				return wait_again(ptracer);
+
+			forget_reported_ptracee(ptracer, status);
+			return status;
+		}
+
+		/* This wait(2) is invalid.  */
+		if (status != 0 && status != -ECHILD && status != -ERESTARTSYS)
+			return status;
+	}
 
 	/* Is there such a stopped ptracee with an event not yet
 	 * passed to its ptracer?  */
