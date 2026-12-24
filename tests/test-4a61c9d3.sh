@@ -6,6 +6,9 @@ fi
 # ioctl(2), then took it for fstat(2): it wrote the size of the file at an
 # address made from the number of this ioctl(2).  This damaged the memory
 # of the programs that had something there.
+#
+# It didn't support ftruncate64(2) and fstat64(2) either, that is what the
+# 32-bit programs use: the size of their "memfd" was always 0.
 
 DIR=${TMPDIR:?}/$(mcookie)
 SCRIPT_DIR=$(dirname "$0")
