@@ -3019,7 +3019,6 @@ int translate_syscall_enter(Tracee *tracee)
 		int fd = peek_reg(tracee, CURRENT, SYSARG_1);
 		word_t buf = peek_reg(tracee, CURRENT, SYSARG_2);
 		word_t len = peek_reg(tracee, CURRENT, SYSARG_3);
-		word_t address;
 		NetlinkSocket *sock = get_netlink_socket(tracee, fd);
 
 		if (sock != NULL && sock->fake) {
@@ -3034,14 +3033,10 @@ int translate_syscall_enter(Tracee *tracee)
 
 		/* The destination can be a named Unix domain socket,
 		 * as the address given to connect(2).  */
-		address = peek_reg(tracee, CURRENT, SYSARG_5);
-		status = translate_send_address(tracee, &address,
-						(int) peek_reg(tracee, CURRENT, SYSARG_6));
+		status = translate_sendto_enter(tracee);
 		if (status <= 0)
 			break;
 
-		poke_reg(tracee, SYSARG_5, address);
-		poke_reg(tracee, SYSARG_6, sizeof(struct sockaddr_un));
 		keep_pushed_args(tracee);
 
 		status = 0;

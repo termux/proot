@@ -45,6 +45,8 @@
 #include "tracee/mem.h"
 #include "tracee/abi.h"
 #include "tracee/reg.h"
+#include "tracee/event.h"
+#include "syscall/sysnum.h"
 #include "path/binding.h"
 #include "path/temp.h"
 #include "path/path.h"
@@ -875,6 +877,74 @@ static int push_data(Tracee *tracee, const void *data, size_t size, word_t *addr
 		return -EFAULT;
 
 	return write_data(tracee, *address, data, size);
+}
+
+#if defined(ARCH_ARM_EABI)
+/**
+ * Replace the sendto(2) @tracee is entering with the sendmsg(2) that
+ * does the same, but to the struct sockaddr_un at @address.  Before
+ * Linux 3.6, a tracer can't change the 5th and 6th arguments of a
+ * syscall on ARM: the kernel had copied them to its stack before the
+ * enter stage, only the first four were read again after it.  This
+ * function returns -errno if an error occurred, otherwise 1.
+ */
+static int replace_sendto_with_sendmsg(Tracee *tracee, word_t address)
+{
+	const size_t sizeof_iovec = 2 * sizeof(word_t);
+	word_t data[2 + 7] = {
+		/* struct iovec */
+		peek_reg(tracee, CURRENT, SYSARG_2),
+		peek_reg(tracee, CURRENT, SYSARG_3),
+		/* struct msghdr */
+		address,
+		sizeof(struct sockaddr_un),
+		0 /* the address of the struct iovec, see below */,
+		1,
+	};
+	word_t data_address;
+	int status;
+
+	data_address = alloc_mem(tracee, sizeof(data));
+	if (data_address == 0)
+		return -EFAULT;
+	data[4] = data_address;
+
+	status = write_data(tracee, data_address, data, sizeof(data));
+	if (status < 0)
+		return status;
+
+	set_sysnum(tracee, PR_sendmsg);
+	poke_reg(tracee, SYSARG_2, data_address + sizeof_iovec);
+	poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_4));
+
+	return 1;
+}
+#endif
+
+/**
+ * Translate the destination of the sendto(2) @tracee is entering, see
+ * translate_send_address().  This function returns -errno if an error
+ * occurred, 0 if nothing was changed, otherwise 1.
+ */
+int translate_sendto_enter(Tracee *tracee)
+{
+	word_t address = peek_reg(tracee, CURRENT, SYSARG_5);
+	int status;
+
+	status = translate_send_address(tracee, &address,
+					(int) peek_reg(tracee, CURRENT, SYSARG_6));
+	if (status <= 0)
+		return status;
+
+#if defined(ARCH_ARM_EABI)
+	if (is_kernel_older_than(3, 6))
+		return replace_sendto_with_sendmsg(tracee, address);
+#endif
+
+	poke_reg(tracee, SYSARG_5, address);
+	poke_reg(tracee, SYSARG_6, sizeof(struct sockaddr_un));
+
+	return 1;
 }
 
 /**

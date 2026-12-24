@@ -66,14 +66,19 @@ static bool seccomp_ptrace_event_supported = false;
  * Return true if the running kernel is older than Linux @major.@minor,
  * false if its version is unknown.
  */
-static bool is_kernel_older_than(int major, int minor)
+bool is_kernel_older_than(int major, int minor)
 {
+	static int kernel_major = 0, kernel_minor = 0;
+	static bool is_known = false;
 	struct utsname uts;
-	int kernel_major = 0, kernel_minor = 0;
 
-	if (uname(&uts) < 0)
-		return false;
-	sscanf(uts.release, "%d.%d", &kernel_major, &kernel_minor);
+	if (!is_known) {
+		if (uname(&uts) < 0)
+			return false;
+		sscanf(uts.release, "%d.%d", &kernel_major, &kernel_minor);
+		is_known = true;
+	}
+
 	return (kernel_major < major) || (kernel_major == major && kernel_minor < minor);
 }
 

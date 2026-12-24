@@ -36,6 +36,7 @@ void translate_recvfrom_exit(Tracee *tracee, word_t address, word_t size_address
 void translate_recvmsg_exit(Tracee *tracee, word_t msghdr_address, int result);
 void translate_recvmmsg_exit(Tracee *tracee, word_t vector_address, int result);
 int translate_send_address(Tracee *tracee, word_t *sock_addr, int size);
+int translate_sendto_enter(Tracee *tracee);
 int translate_sendmsg_enter(Tracee *tracee, word_t *msghdr_addr);
 int translate_sendmmsg_enter(Tracee *tracee, word_t *vector_addr, word_t *vlen);
 int translate_sendmmsg_exit(Tracee *tracee, word_t vector_addr, word_t copy_addr, word_t count);
