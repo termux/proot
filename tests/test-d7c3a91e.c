@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,6 +210,23 @@ static void check_shadow_kept(Usage usage)
 	}
 }
 
+/* Some old kernels refuse it, the 3.1 one of an Android tablet for
+ * instance.  */
+static bool is_sendfile_to_pipe_supported(void)
+{
+	bool is_supported;
+	int file_fd;
+	int fds[2];
+
+	CHECK((file_fd = open("/proc/self/exe", O_RDONLY)) >= 0);
+	CHECK(pipe(fds) == 0);
+	is_supported = (sendfile(fds[1], file_fd, NULL, 2) == 2 || errno != EINVAL);
+	close(fds[0]);
+	close(fds[1]);
+	close(file_fd);
+	return is_supported;
+}
+
 int main(void)
 {
 	struct termios termios;
@@ -244,7 +262,8 @@ int main(void)
 	check_shadow_kept(READER_SPLICES_TO_NULL);
 	check_shadow_kept(READER_SPLICES_TO_PIPE);
 	check_shadow_kept(READER_TRIES_SENDFILE);
-	check_shadow_kept(WRITER_SENDS_FILE);
+	if (is_sendfile_to_pipe_supported())
+		check_shadow_kept(WRITER_SENDS_FILE);
 
 	exit(EXIT_SUCCESS);
 }

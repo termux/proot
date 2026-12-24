@@ -87,8 +87,15 @@ static void check(const char *what, long result, const Stat *stats)
 
 static void check_descriptor(const char *what, int fd)
 {
+	Stat unused;
+
 	printf("%s\n", what);
-	CHECK("fstat", NR_fstat, fd, &stats);
+
+	/* Before Linux 3.6, it refuses the descriptors open with O_PATH.  */
+	if (   (fcntl(fd, F_GETFL) & O_PATH) == 0
+	    || syscall(NR_fstat, fd, &unused) == 0
+	    || errno != EBADF)
+		CHECK("fstat", NR_fstat, fd, &stats);
 	CHECK("fstatat, empty path", NR_fstatat, fd, "", &stats, AT_EMPTY_PATH);
 	CHECK("fstatat, empty path, nofollow", NR_fstatat, fd, "", &stats,
 		AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
