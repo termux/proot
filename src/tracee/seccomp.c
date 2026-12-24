@@ -638,10 +638,22 @@ static int handle_seccomp_event_common(Tracee *tracee)
 			set_result_after_seccomp(tracee, -ENOSYS);
 			break;
 		}
+
+		/* Only 32-bit tracees have ftruncate64(2): its 64-bit
+		 * length is made of two registers, the first of which
+		 * has to be even on ARM.  Keep the sign: the kernel
+		 * refuses negative lengths.  */
+		const int64_t length = (int32_t) peek_reg(tracee, CURRENT, SYSARG_2);
+
 		set_sysnum(tracee, PR_ftruncate64);
-		poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_2));
+#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
 		poke_reg(tracee, SYSARG_2, 0);
-		poke_reg(tracee, SYSARG_4, 0);
+		poke_reg(tracee, SYSARG_3, (uint32_t) length);
+		poke_reg(tracee, SYSARG_4, (uint32_t) (length >> 32));
+#else
+		poke_reg(tracee, SYSARG_2, (uint32_t) length);
+		poke_reg(tracee, SYSARG_3, (uint32_t) (length >> 32));
+#endif
 		restart_syscall_after_seccomp(tracee);
 		break;
 	}
