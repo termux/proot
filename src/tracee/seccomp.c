@@ -78,6 +78,19 @@ static void set_original_regs_after_seccomp(Tracee *tracee)
 }
 
 /**
+ * Make the syscalls that extensions chained to the one that raised the
+ * SIGSYS, while it was emulated right here: there's no exit stage to
+ * make them.  The last one gives the tracee its registers back, from
+ * the ORIGINAL ones: set_original_regs_after_seccomp() has to be called
+ * first.
+ */
+static void make_chained_syscalls_after_seccomp(Tracee *tracee)
+{
+	chain_next_syscall(tracee);
+	push_specific_regs(tracee, false);
+}
+
+/**
  * Handle SIGSYS signal that was caused by system seccomp policy.
  *
  * Return 0 to swallow signal or SIGSYS to deliver it to process.
@@ -638,6 +651,8 @@ static int handle_seccomp_event_common(Tracee *tracee)
 	{
 		set_original_regs_after_seccomp(tracee);
 		set_result_after_seccomp(tracee, handle_statx_syscall(tracee, true));
+		if (has_chained_syscalls(tracee))
+			make_chained_syscalls_after_seccomp(tracee);
 		break;
 	}
 

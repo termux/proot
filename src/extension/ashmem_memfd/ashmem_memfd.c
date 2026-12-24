@@ -15,6 +15,7 @@
 #include "path/path.h"
 #include "tracee/mem.h"
 #include "tracee/seccomp.h"
+#include "tracee/statx.h"
 #include "syscall/chain.h"
 #include "syscall/syscall.h" /* set_sysarg_data,  */
 #include "tracee/abi.h"
@@ -242,6 +243,40 @@ static void ashmem_memfd_handle_stat_exit(Tracee *tracee, AshmemMemfdState *stat
 	state->chain_state = CS_STAT_CHAINED_IOCTL;
 }
 
+/**
+ * Ask the driver for the size of the "memfd" that the statx(2) made by
+ * @tracee is about, if any: the kernel, or PRoot when it emulates this
+ * syscall, only knows that "/dev/ashmem" is a device.  This function
+ * returns -errno if an error occurred, otherwise 0.
+ */
+static int ashmem_memfd_handle_statx(Extension *extension, Tracee *tracee,
+				const struct statx_syscall_state *stats)
+{
+	AshmemMemfdState *state = talloc_get_type_abort(extension->config, AshmemMemfdState);
+	const word_t address = peek_reg(tracee, ORIGINAL, SYSARG_5);
+	int status;
+
+	if (   stats->fd < 0
+	    || strcmp(stats->host_path, "/dev/ashmem") != 0
+	    || (stats->statx_buf.stx_mask & STATX_SIZE) == 0
+	    || stats->statx_buf.stx_size != 0)
+		return 0;
+
+	/* When this syscall is emulated, nothing checked this address
+	 * yet.  The result of the chained syscall would hide the error. */
+	status = write_data(tracee, address, &stats->statx_buf, sizeof(stats->statx_buf));
+	if (status < 0)
+		return status;
+
+	status = register_chained_syscall(tracee, PR_ioctl, stats->fd, ASHMEM_GET_SIZE, 0, 0, 0, 0);
+	if (status < 0)
+		return status;
+
+	state->addr = address + offsetof(struct statx, stx_size);
+	state->chain_state = CS_STAT_CHAINED_IOCTL;
+	return 0;
+}
+
 int ashmem_memfd_callback(Extension *extension, ExtensionEvent event, intptr_t data1, intptr_t data2)
 {
 	switch (event) {
@@ -307,6 +342,10 @@ int ashmem_memfd_callback(Extension *extension, ExtensionEvent event, intptr_t d
 		}
 		return 0;
 	}
+	case STATX_SYSCALL:
+		return ashmem_memfd_handle_statx(extension, TRACEE(extension),
+						(const struct statx_syscall_state *) data1);
+
 	default:
 		return 0;
 	}

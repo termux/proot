@@ -1,7 +1,8 @@
 /* Change the size of an anonymous file with all the variants of
- * ftruncate(2), and get it with all the variants of fstat(2).  Check as
- * well that nothing else changes: neither the memory nor the registers of
- * this program.  It returns 125 if this can't be checked here.
+ * ftruncate(2), and get it with all the variants of fstat(2) and with
+ * statx(2).  Check as well that nothing else changes: neither the memory
+ * nor the registers of this program.  It returns 125 if this can't be
+ * checked here.
  *
  * With --ashmem-memfd, PRoot replaces memfd_create(2) with the opening
  * of "/dev/ashmem", ftruncate(2) with ioctl(ASHMEM_SET_SIZE), and asks
@@ -42,6 +43,22 @@
 #define OFFSETOF_SIZE_64 44
 #define SIZEOF_STAT_64   96
 #endif
+#endif
+
+/* struct statx, STATX_BASIC_STATS and SYS_statx: the C library may be too
+ * old for them.  */
+#define OFFSETOF_STATX_SIZE 40
+#define SIZEOF_STATX        256
+#define MY_STATX_BASIC_STATS 0x7ff
+
+#if defined(__x86_64__)
+#define MY_SYS_statx 332
+#elif defined(__i386__)
+#define MY_SYS_statx 383
+#elif defined(__aarch64__)
+#define MY_SYS_statx 291
+#elif defined(__arm__)
+#define MY_SYS_statx 397
 #endif
 
 static uint8_t *pages[2];
@@ -89,44 +106,59 @@ static void check_pages(const char *what)
 	}
 }
 
-/* ftruncate(2), by hand where the C library could hide that registers
- * were changed.  */
-static long raw_ftruncate(long length)
+/* Make a syscall, by hand where the C library could hide that registers
+ * were changed.  This function returns -errno if an error occurred.  */
+static long raw_syscall(const char *what, long number, long arg1, long arg2,
+		long arg3, long arg4, long arg5)
 {
 	int preserved = 1;
 	long result;
 #if defined(__x86_64__) && !defined(__ILP32__)
-	register long rdx __asm__("rdx") = 0x5555;
-	long rdi = fd, rsi = length;
+	register long r10 __asm__("r10") = arg4;
+	register long r8 __asm__("r8") = arg5;
+	long rdi = arg1, rsi = arg2, rdx = arg3;
 
 	__asm__ volatile("syscall"
-		: "=a" (result), "+D" (rdi), "+S" (rsi), "+d" (rdx)
-		: "0" (SYS_ftruncate)
+		: "=a" (result), "+D" (rdi), "+S" (rsi), "+d" (rdx), "+r" (r10), "+r" (r8)
+		: "0" (number)
 		: "rcx", "r11", "memory", "cc");
-	preserved = (rdi == fd && rsi == length && rdx == 0x5555);
+	preserved = (rdi == arg1 && rsi == arg2 && rdx == arg3 && r10 == arg4 && r8 == arg5);
 #elif defined(__aarch64__)
-	register long x8 __asm__("x8") = SYS_ftruncate;
-	register long x0 __asm__("x0") = fd;
-	register long x1 __asm__("x1") = length;
-	register long x2 __asm__("x2") = 0x5555;
+	register long x8 __asm__("x8") = number;
+	register long x0 __asm__("x0") = arg1;
+	register long x1 __asm__("x1") = arg2;
+	register long x2 __asm__("x2") = arg3;
+	register long x3 __asm__("x3") = arg4;
+	register long x4 __asm__("x4") = arg5;
 
 	__asm__ volatile("svc 0"
-		: "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x8)
+		: "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x8)
 		:
 		: "memory", "cc");
 	result = x0;
-	preserved = (x1 == length && x2 == 0x5555 && x8 == SYS_ftruncate);
+	preserved = (x1 == arg2 && x2 == arg3 && x3 == arg4 && x4 == arg5 && x8 == number);
 #else
-	result = syscall(SYS_ftruncate, fd, length);
+	result = syscall(number, arg1, arg2, arg3, arg4, arg5);
 	if (result == -1)
 		result = -errno;
 #endif
 	if (!preserved)
-		FAIL("ftruncate: registers changed");
+		FAIL("%s: registers changed", what);
 	return result;
 }
 
-/* Check the size a variant of fstat(2) wrote in @stats, at @offset, and
+static long raw_ftruncate(long length)
+{
+	return raw_syscall("ftruncate", SYS_ftruncate, fd, length, 0x3333, 0x4444, 0x5555);
+}
+
+static long raw_statx(int dirfd, const char *path, void *stats)
+{
+	return raw_syscall("statx", MY_SYS_statx, dirfd, (long) path, AT_EMPTY_PATH,
+			MY_STATX_BASIC_STATS, (long) stats);
+}
+
+/* Check the size a variant of fstat(2), or statx(2), wrote in @stats, at @offset, and
  * that nothing was written after the structure.  */
 static void check_stat(const char *what, long result, uint8_t *stats, size_t offset,
 		size_t size, long long expected)
@@ -159,8 +191,9 @@ static void check_stat(const char *what, long result, uint8_t *stats, size_t off
 
 static void check_size(long long expected)
 {
-	uint8_t stats[256] __attribute__((aligned(8)));
+	uint8_t stats[SIZEOF_STATX + 64] __attribute__((aligned(8)));
 	struct stat libc_stats;
+	long result;
 
 	memset(stats, 0xA5, sizeof(stats));
 
@@ -177,6 +210,14 @@ static void check_size(long long expected)
 		OFFSETOF_SIZE_64, SIZEOF_STAT_64, expected);
 #endif
 
+	/* PRoot emulates it where it isn't supported or allowed.  */
+	result = raw_statx(fd, "", stats);
+	if (result < 0)
+		FAIL("statx: %s", strerror(-result));
+	else
+		check_stat("statx", result, stats, OFFSETOF_STATX_SIZE, SIZEOF_STATX, expected);
+
+	/* With some C libraries, this is statx(2) as well.  */
 	if (fstat(fd, &libc_stats) < 0)
 		FAIL("fstat of the C library: %s", strerror(errno));
 	else if (libc_stats.st_size != expected)
@@ -191,6 +232,36 @@ static void check_ftruncate(const char *what, long result, long long length)
 		FAIL("%s: %s", what, strerror(-result));
 	else
 		check_size(length);
+}
+
+/* Check what statx(2) does when it isn't about the size of @fd.  */
+static void check_other_statx(void)
+{
+	uint8_t stats[SIZEOF_STATX + 64] __attribute__((aligned(8)));
+	long long size;
+	long result;
+	int file;
+
+	result = raw_statx(fd, "", NULL);
+	if (result != -EFAULT)
+		FAIL("statx, bad address: %ld", result);
+
+	memset(stats, 0xA5, sizeof(stats));
+	result = raw_statx(AT_FDCWD, "/dev/ashmem", stats);
+	if (result == -ENOENT)
+		memset(stats, 0xA5, sizeof(stats));
+	else
+		check_stat("statx, path", result, stats, OFFSETOF_STATX_SIZE, SIZEOF_STATX, 0);
+
+	file = open("/proc/self/exe", O_RDONLY);
+	size = lseek(file, 0, SEEK_END);
+	if (file < 0 || size <= 0) {
+		FAIL("/proc/self/exe: %s", strerror(errno));
+		return;
+	}
+	result = raw_statx(file, "", stats);
+	check_stat("statx, other file", result, stats, OFFSETOF_STATX_SIZE, SIZEOF_STATX, size);
+	close(file);
 }
 
 int main(void)
@@ -210,6 +281,7 @@ int main(void)
 
 	result = ftruncate64(fd, 54321);
 	check_ftruncate("ftruncate64", result < 0 ? -errno : 0, 54321);
+	check_other_statx();
 
 	/* The size remains the same if it is invalid.  */
 	result = raw_ftruncate(-1);
@@ -218,6 +290,17 @@ int main(void)
 	if (ftruncate64(fd, -1) != -1 || errno != EINVAL)
 		FAIL("ftruncate64, negative length: errno %d", errno);
 	check_size(54321);
+
+	/* On ARM, the register of the descriptor is the one of the result:
+	 * this looks like a success once SIGSYS canceled the syscall.  */
+	if (dup2(fd, 0) != 0) {
+		FAIL("dup2: %s", strerror(errno));
+	}
+	else {
+		close(fd);
+		fd = 0;
+		check_size(54321);
+	}
 
 	/* The driver can't have more than 4 GiB in 32-bit programs.  This
 	 * must not become a smaller size, silently.  */

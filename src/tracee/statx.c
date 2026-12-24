@@ -34,10 +34,9 @@ static bool is_statx_canceled(const Tracee *tracee)
 
 int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 	RegVersion regVersion = from_sigsys ? CURRENT : ORIGINAL;
-	struct statx_syscall_state state = {};
+	struct statx_syscall_state state = { .fd = -1 };
 	char guest_path[PATH_MAX] = {};
 	struct stat stat_buf = {};
-	bool do_fstat = false;
 
 	/* The kernel's answer stands, unless statx() itself is missing:
 	 * ENOSYS before Linux 4.11, or EPERM when a seccomp policy
@@ -98,7 +97,7 @@ int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 				status = translate_path(tracee, state.host_path, AT_FDCWD, ".", !do_lstat);
 		} else {
 			status = readlink_proc_pid_fd(tracee->pid, dirfd, state.host_path);
-			do_fstat = true;
+			state.fd = (int) dirfd;
 		}
 	} else {
 		if (status >= PATH_MAX) {
@@ -115,9 +114,9 @@ int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 
 	if (!kernel_succeeded) {
 		/* Call [l]stat() on translated path */
-		if (do_fstat) {
+		if (state.fd >= 0) {
 			char link[32] = {}; /* 32 > sizeof("/proc//cwd") + sizeof(#ULONG_MAX) */
-			snprintf(link, sizeof(link), "/proc/%d/fd/%d", tracee->pid, (int) dirfd);
+			snprintf(link, sizeof(link), "/proc/%d/fd/%d", tracee->pid, state.fd);
 			status = stat(link, &stat_buf);
 		} else if (do_lstat) {
 			status = lstat(state.host_path, &stat_buf);

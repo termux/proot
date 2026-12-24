@@ -14,6 +14,9 @@ struct statx_syscall_state {
 	/* Host path to statx()'d file */
 	char host_path[PATH_MAX];
 
+	/* Descriptor statx()'d, -1 if the tracee gave a path instead */
+	int fd;
+
 	/* This is statx structure that will be returned
 	 * Extensions can fill additional data in it
 	 *
