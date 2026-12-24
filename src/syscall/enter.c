@@ -3098,6 +3098,7 @@ int translate_syscall_enter(Tracee *tracee)
 		word_t result;
 
 		tracee->recv_fake_netlink = false;
+		tracee->peeked_size_msghdr = 0;
 		if (   sock != NULL && sock->fake
 		    && !prepare_fake_netlink_recv(tracee, sock)
 		    && emulate_fake_netlink_recvfrom(tracee, sock,
@@ -3124,6 +3125,11 @@ int translate_syscall_enter(Tracee *tracee)
 			tracee->restart_how = PTRACE_SYSCALL;
 		}
 
+		if (sock != NULL && sock->fake
+		    && prepare_peeked_size_exit(tracee, MAX_FAKE_NETLINK_REPLY,
+						(int) peek_reg(tracee, CURRENT, SYSARG_4)))
+			request_sysexit(tracee);
+
 		status = 0;
 		break;
 	}
@@ -3134,6 +3140,7 @@ int translate_syscall_enter(Tracee *tracee)
 		word_t result;
 
 		tracee->recv_fake_netlink = false;
+		tracee->peeked_size_msghdr = 0;
 		if (   sock != NULL && sock->fake
 		    && !prepare_fake_netlink_recv(tracee, sock)
 		    && emulate_fake_netlink_recvmsg(tracee, sock,
@@ -3153,6 +3160,11 @@ int translate_syscall_enter(Tracee *tracee)
 			tracee->sysexit_pending = true;
 			tracee->restart_how = PTRACE_SYSCALL;
 		}
+
+		if (sock != NULL && sock->fake
+		    && prepare_peeked_size_exit(tracee, MAX_FAKE_NETLINK_REPLY,
+						(int) peek_reg(tracee, CURRENT, SYSARG_3)))
+			request_sysexit(tracee);
 
 		status = 0;
 		break;

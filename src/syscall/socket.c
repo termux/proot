@@ -47,6 +47,7 @@
 #include "tracee/reg.h"
 #include "tracee/event.h"
 #include "syscall/sysnum.h"
+#include "syscall/chain.h"
 #include "path/binding.h"
 #include "path/temp.h"
 #include "path/path.h"
@@ -1450,6 +1451,78 @@ void translate_recvmsg_exit(Tracee *tracee, word_t address, int result)
 	TALLOC_FREE(tracee->recv_name_sizes);
 end:
 	tracee->recv_fake_netlink = false;
+}
+
+/* Where prepare_peeked_size_exit() makes the kernel write a message: as
+ * many times as needed over this number of bytes.  */
+#define PEEK_BUFFER_SIZE 512
+
+/**
+ * Prepare the measure of the message @tracee is about to receive from an
+ * AF_UNIX socket that stands for a netlink one, with recvfrom(2) or
+ * recvmsg(2) and @flags; it is @max_size bytes long at most.  Netlink
+ * sockets report the length of the whole message when MSG_TRUNC is set,
+ * no matter the size of the buffer: libnetlink of iproute2, sd-netlink
+ * of systemd, ... get the size of the buffer to allocate that way, along
+ * with MSG_PEEK.  AF_UNIX ones do so since Linux 3.4 only: the number of
+ * bytes copied was reported before, that is none in this case, which
+ * means the end of the file.  This isn't done for recv(2) and
+ * socketcall(2), nor when MSG_TRUNC is used without MSG_PEEK: the
+ * message is gone then.  This function returns whether the exit stage
+ * has to call translate_peeked_size_exit().
+ */
+bool prepare_peeked_size_exit(Tracee *tracee, size_t max_size, int flags)
+{
+	const size_t nb_buffers = (max_size + PEEK_BUFFER_SIZE - 1) / PEEK_BUFFER_SIZE;
+	const size_t sizeof_iovecs = nb_buffers * 2 * sizeof_word(tracee);
+	const size_t size = SIZEOF_MSGHDR(tracee) + sizeof_iovecs;
+	word_t address;
+	uint8_t *data;
+	size_t i;
+
+	if (   (flags & (MSG_PEEK | MSG_TRUNC)) != (MSG_PEEK | MSG_TRUNC)
+	    || !is_kernel_older_than(3, 4))
+		return false;
+
+	data = talloc_zero_size(tracee->ctx, size);
+	if (data == NULL)
+		return false;
+
+	/* The stack pointer can be moved only now.  */
+	address = alloc_mem(tracee, size + PEEK_BUFFER_SIZE);
+	if (address == 0)
+		return false;
+
+	set_word(tracee, data + 2 * sizeof_word(tracee), address + SIZEOF_MSGHDR(tracee));
+	set_word(tracee, data + 3 * sizeof_word(tracee), nb_buffers);
+	for (i = 0; i < nb_buffers; i++) {
+		uint8_t *iovec = data + SIZEOF_MSGHDR(tracee) + i * 2 * sizeof_word(tracee);
+
+		set_word(tracee, iovec, address + size);
+		set_word(tracee, iovec + sizeof_word(tracee), PEEK_BUFFER_SIZE);
+	}
+
+	if (write_data(tracee, address, data, size) < 0)
+		return false;
+
+	tracee->peeked_size_msghdr = address;
+	return true;
+}
+
+/**
+ * Make the recvfrom(2) or recvmsg(2) of @tracee on @fd return the length
+ * of the whole message it peeked, now that the kernel returned @result:
+ * this is what the recvmsg(2) chained to it returns, if any.  See
+ * prepare_peeked_size_exit().
+ */
+void translate_peeked_size_exit(Tracee *tracee, int fd, int result)
+{
+	const word_t msghdr = tracee->peeked_size_msghdr;
+
+	tracee->peeked_size_msghdr = 0;
+
+	if (msghdr != 0 && result >= 0)
+		(void) register_chained_syscall(tracee, PR_recvmsg, fd, msghdr, MSG_PEEK, 0, 0, 0);
 }
 
 /**

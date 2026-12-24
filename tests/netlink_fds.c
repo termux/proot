@@ -261,6 +261,9 @@ static void open_all(void)	{ for (nb_fds = 0; nb_fds < 12; nb_fds++) fds[nb_fds]
 static void threads(void)
 {
 	char buffer[16384] __attribute__((aligned(8)));
+	struct msghdr message;
+	struct iovec no_buffer;
+	ssize_t size;
 	int i;
 
 	start_worker();
@@ -280,6 +283,17 @@ static void threads(void)
 	in_worker(peek_reply);
 	if (peeked <= 0)
 		FAIL("MSG_PEEK in the other thread: %d", peeked);
+
+	/* The way it really does.  */
+	memset(&no_buffer, 0, sizeof(no_buffer));
+	memset(&message, 0, sizeof(message));
+	message.msg_iov    = &no_buffer;
+	message.msg_iovlen = 1;
+	size = recvmsg(fds[0], &message, MSG_PEEK | MSG_TRUNC);
+	if (size != peeked)
+		FAIL("recvmsg says %zd, recv said %d", size, peeked);
+	if ((message.msg_flags & MSG_TRUNC) == 0)
+		FAIL("recvmsg doesn't say the datagram is truncated");
 	if (recv(fds[0], buffer, sizeof(buffer), 0) != peeked)
 		FAIL("the datagram isn't the size MSG_PEEK said");
 	(void) nl_reply(fds[0], 3);

@@ -932,6 +932,9 @@ void translate_syscall_exit(Tracee *tracee)
 		else
 			translate_recvmsg_exit(tracee, peek_reg(tracee, ORIGINAL, SYSARG_2),
 					       (int) syscall_result);
+
+		translate_peeked_size_exit(tracee, (int) peek_reg(tracee, ORIGINAL, SYSARG_1),
+					   (int) syscall_result);
 		goto end;
 
 	case PR_recvmmsg:

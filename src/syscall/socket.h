@@ -35,6 +35,8 @@ bool prepare_recvmmsg_exit(Tracee *tracee, int fd, word_t vector_address, word_t
 void translate_recvfrom_exit(Tracee *tracee, word_t address, word_t size_address, int result);
 void translate_recvmsg_exit(Tracee *tracee, word_t msghdr_address, int result);
 void translate_recvmmsg_exit(Tracee *tracee, word_t vector_address, int result);
+bool prepare_peeked_size_exit(Tracee *tracee, size_t max_size, int flags);
+void translate_peeked_size_exit(Tracee *tracee, int fd, int result);
 int translate_send_address(Tracee *tracee, word_t *sock_addr, int size);
 int translate_sendto_enter(Tracee *tracee);
 int translate_sendmsg_enter(Tracee *tracee, word_t *msghdr_addr);

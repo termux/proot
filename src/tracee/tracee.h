@@ -171,6 +171,12 @@ typedef struct tracee {
 	 * see syscall/socket.c.  */
 	uint32_t *recv_name_sizes;
 
+	/* The struct msghdr PRoot reserved in the tracee's stack for
+	 * the recvmsg(2) that measures the message a recvfrom(2) or
+	 * recvmsg(2) peeks, or 0, from the enter stage of the latter
+	 * to its exit stage, see syscall/socket.c.  */
+	word_t peeked_size_msghdr;
+
 	/* Support for ptrace emulation (tracer side).  */
 	struct {
 		size_t nb_ptracees;
