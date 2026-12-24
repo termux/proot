@@ -132,7 +132,16 @@ int handle_seccomp_event(Tracee* tracee)
 
 	print_current_regs(tracee, 3, "seccomp SIGSYS");
 
-	return handle_seccomp_event_common(tracee);
+	ret = handle_seccomp_event_common(tracee);
+
+#ifdef HAS_POKEDATA_WORKAROUND
+	/* Writing in the tracee with this workaround cancels the syscall
+	 * the tracee is entering, but there's none here: don't make the
+	 * next one twice.  */
+	tracee->pokedata_workaround_cancelled_syscall = false;
+#endif
+
+	return ret;
 }
 
 void fix_and_restart_enosys_syscall(Tracee* tracee)
