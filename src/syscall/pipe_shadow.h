@@ -65,10 +65,11 @@ bool shadow_pipes_held(void);
  * Make sure a one-shot ITIMER_REAL is running if shadows are held, so
  * that waitpid(2) gets interrupted and shadow_pipes_reap() runs even
  * while every tracee is blocked — a writer blocked on a full pipe
- * generates no ptrace event.  Call this right before waitpid(2).  The
- * caller must handle SIGALRM without SA_RESTART.
+ * generates no ptrace event.  This is also done if the caller has a
+ * periodic work of its own, as told by @is_needed.  Call this right
+ * before waitpid(2).  The caller must handle SIGALRM without SA_RESTART.
  */
-void shadow_pipes_start_timer(void);
+void shadow_pipes_start_timer(bool is_needed);
 
 /**
  * Stop the timer above if it is about to expire.  Call this once

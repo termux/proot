@@ -63,6 +63,21 @@ static bool seccomp_after_ptrace_enter = false;
 static bool seccomp_ptrace_event_supported = false;
 
 /**
+ * Return true if the running kernel is older than Linux @major.@minor,
+ * false if its version is unknown.
+ */
+static bool is_kernel_older_than(int major, int minor)
+{
+	struct utsname uts;
+	int kernel_major = 0, kernel_minor = 0;
+
+	if (uname(&uts) < 0)
+		return false;
+	sscanf(uts.release, "%d.%d", &kernel_major, &kernel_minor);
+	return (kernel_major < major) || (kernel_major == major && kernel_minor < minor);
+}
+
+/**
  * Return true if the running kernel is new enough to generate
  * PTRACE_EVENT_SECCOMP stops (requires Linux >= 3.5).  Old Android
  * kernels (e.g. 3.1.x nougat) backport SECCOMP_MODE_FILTER but
@@ -71,13 +86,7 @@ static bool seccomp_ptrace_event_supported = false;
  */
 static bool kernel_supports_ptrace_event_seccomp(void)
 {
-	struct utsname uts;
-	int major = 0, minor = 0;
-
-	if (uname(&uts) < 0)
-		return true; /* assume supported if uname fails */
-	sscanf(uts.release, "%d.%d", &major, &minor);
-	return (major > 3) || (major == 3 && minor >= 5);
+	return !is_kernel_older_than(3, 5);
 }
 
 /**
@@ -329,6 +338,8 @@ static void check_architecture(Tracee *tracee)
  */
 int event_loop()
 {
+	/* See give_up_killed_creators().  */
+	const bool is_vfork_unkillable = is_kernel_older_than(3, 3);
 	struct sigaction signal_action;
 	sigset_t handled_signals;
 	long status;
@@ -430,6 +441,7 @@ int event_loop()
 		note(NULL, WARNING, SYSTEM, "sigprocmask()");
 
 	while (1) {
+		bool has_held_children;
 		int tracee_status;
 		Tracee *tracee;
 		int saved_errno;
@@ -440,6 +452,7 @@ int event_loop()
 		free_terminated_tracees();
 
 		/* Some of them might have been creating a child.  */
+		has_held_children = is_vfork_unkillable && give_up_killed_creators();
 		kill_lost_children();
 
 		/* Release shadow pipe read ends that are of no use
@@ -451,8 +464,10 @@ int event_loop()
 		 * blocked, in which case no event is ever coming.  Once
 		 * waitpid(2) returned, the timer is stopped only if it
 		 * is about to expire: doing so for each event would cost
-		 * two syscalls every time.  */
-		shadow_pipes_start_timer();
+		 * two syscalls every time.  This is also how the
+		 * creators of the children that are still held get
+		 * checked again.  */
+		shadow_pipes_start_timer(has_held_children);
 
 		/* Wait for the next tracee's stop. */
 		pid = waitpid(-1, &tracee_status, __WALL);

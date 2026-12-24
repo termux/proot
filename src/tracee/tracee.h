@@ -491,6 +491,7 @@ extern void resolve_pending_child(Tracee *parent);
 extern void start_forking(Tracee *tracee);
 extern void hold_child(Tracee *child);
 extern void adopt_held_children(void);
+extern bool give_up_killed_creators(void);
 extern void kill_lost_children(void);
 extern Tracee *new_dummy_tracee(TALLOC_CTX *context);
 extern void terminate_tracee(Tracee *tracee);

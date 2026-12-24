@@ -356,9 +356,9 @@ static bool is_timer_far_from_expiry(void)
 	    && elapsed_ms(&timer_start) < SHADOW_TIMER_MS - SHADOW_TIMER_MARGIN_MS;
 }
 
-void shadow_pipes_start_timer(void)
+void shadow_pipes_start_timer(bool is_needed)
 {
-	if (!shadow_pipes_held()) {
+	if (!is_needed && !shadow_pipes_held()) {
 		shadow_pipes_stop_timer();
 		return;
 	}

@@ -36,6 +36,7 @@
 #include <sys/wait.h>   /* waitid(2), */
 #include <sys/syscall.h> /* SYS_tgkill, */
 #include <errno.h>      /* E*, */
+#include <time.h>       /* clock_gettime(2), */
 #include <inttypes.h>   /* PRI*, */
 
 #include "tracee/tracee.h"
@@ -62,6 +63,11 @@ static uint64_t last_fork_serial;
  * handled, minus the children that were killed because of that.  See
  * kill_lost_children().  */
 static size_t nb_lost_forks;
+
+/* Minimal time between two checks of give_up_killed_creators().  It is
+ * called again after SHADOW_TIMER_MARGIN_MS at least when no event
+ * comes, so this has to be shorter.  */
+#define KILLED_CREATORS_INTERVAL_MS 20
 
 
 /**
@@ -736,6 +742,62 @@ static bool may_have_creator(const Tracee *child)
 	}
 
 	return false;
+}
+
+/**
+ * Tell whether SIGKILL was sent to the thread @pid, which didn't handle
+ * it yet.
+ */
+static bool is_being_killed(pid_t pid)
+{
+	unsigned long long signals;
+
+	return (read_proc_status_field(pid, "SigPnd: %llx", &signals)
+		&& (signals & (1ULL << (SIGKILL - 1))) != 0);
+}
+
+/**
+ * Consider that the tracees which were killed in a fork-like syscall are
+ * dead already, as regards their new child.  This is needed only before
+ * Linux 3.3, where SIGKILL doesn't interrupt vfork(2): such a tracee
+ * doesn't report its child, as explained below, but it doesn't end
+ * before this child does.  PRoot keeps this child stopped, so it gets no
+ * event from any of them.
+ *
+ * This function returns true if it has to be called again, even if no
+ * event comes in the meantime.
+ */
+bool give_up_killed_creators(void)
+{
+	static struct timespec last_check;
+	struct timespec now;
+	Tracee *tracee;
+
+	LIST_FOREACH(tracee, &tracees, link) {
+		if (is_held(tracee) && !tracee->running)
+			break;
+	}
+	if (tracee == NULL)
+		return false;
+
+	/* Almost always, the event of the creator is about to come.  */
+	if (   clock_gettime(CLOCK_MONOTONIC, &now) == 0
+	    && (now.tv_sec - last_check.tv_sec) * 1000
+	     + (now.tv_nsec - last_check.tv_nsec) / 1000000 < KILLED_CREATORS_INTERVAL_MS)
+		return true;
+	last_check = now;
+
+	LIST_FOREACH(tracee, &tracees, link) {
+		if (   (!tracee->is_forking && !tracee->pending_child)
+		    || !is_being_killed(tracee->pid))
+			continue;
+
+		tracee->is_forking = false;
+		tracee->pending_child = false;
+		nb_lost_forks++;
+	}
+
+	return true;
 }
 
 /**
