@@ -275,6 +275,10 @@ static bool translate_syscall_stage(Tracee *tracee, bool may_finish_at_enter)
 		}
 #endif
 
+		/* If this was a fork-like syscall, either its event was
+		 * handled already or it failed.  */
+		tracee->is_forking = false;
+
 		print_current_regs(tracee, 5, "sysexit start");
 
 		/* Translate the syscall only if it was actually

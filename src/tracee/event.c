@@ -439,6 +439,9 @@ int event_loop()
 		/* This is the only safe place to free tracees.  */
 		free_terminated_tracees();
 
+		/* Some of them might have been creating a child.  */
+		kill_lost_children();
+
 		/* Release shadow pipe read ends that are of no use
 		 * anymore.  */
 		shadow_pipes_reap();
@@ -878,7 +881,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			/* Stop this tracee until PRoot has received
 			 * the EVENT_*FORK|CLONE notification.  */
 			if (tracee->exe == NULL) {
-				tracee->sigstop = SIGSTOP_PENDING;
+				hold_child(tracee);
 				signal = -1;
 
 				/* Unless that notification came without

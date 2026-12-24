@@ -381,6 +381,19 @@ typedef struct tracee {
 	/* Ensure the sysexit stage is always hit under seccomp.  */
 	bool sysexit_pending;
 
+	/* True while the kernel may be creating a child for this tracee:
+	 * from the enter stage of a fork-like syscall until its event is
+	 * handled, or until its exit stage if there's no event.  If this
+	 * tracee ends in the meantime, nobody will tell PRoot whose
+	 * child it is (see kill_lost_children()).  */
+	bool is_forking;
+
+	/* Serial number of the latest fork-like syscall of this tracee.
+	 * For a child that is stopped until its parent is known, this is
+	 * the one of the latest such syscall when it was stopped: its
+	 * parent can't have a greater number.  */
+	uint64_t fork_serial;
+
 	/* True when the kernel reported a fork event of this tracee
 	 * without the new child's PID; the child, created with
 	 * pending_clone_flags and starting with the stack pointer
@@ -475,7 +488,10 @@ extern bool read_proc_status_field(pid_t pid, const char *format, ...) FORMAT(sc
 extern int read_proc_status_ids(pid_t pid, pid_t *tgid, pid_t *ppid, pid_t *tracer);
 extern Tracee *get_execve_tracee(Tracee *leader);
 extern void resolve_pending_child(Tracee *parent);
+extern void start_forking(Tracee *tracee);
+extern void hold_child(Tracee *child);
 extern void adopt_held_children(void);
+extern void kill_lost_children(void);
 extern Tracee *new_dummy_tracee(TALLOC_CTX *context);
 extern void terminate_tracee(Tracee *tracee);
 extern void free_terminated_tracees();

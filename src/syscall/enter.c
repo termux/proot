@@ -118,9 +118,14 @@
  * event loop synchronised (the parent's clone(2) still reports a
  * sysexit after PTRACE_EVENT_FORK).  Harmless on kernels where the
  * fast path already worked: it only adds one ptrace stop per fork.
+ *
+ * The exit stage also tells that no child is about to be reported
+ * anymore, whether the syscall succeeded or not: PRoot has to know
+ * which tracees are creating a child (see kill_lost_children()).
  */
 static void force_fork_sysexit(Tracee *tracee)
 {
+	start_forking(tracee);
 	tracee->sysexit_pending = true;
 	tracee->restart_how = PTRACE_SYSCALL;
 }
