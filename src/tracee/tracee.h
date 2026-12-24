@@ -296,6 +296,11 @@ typedef struct tracee {
 	 * emulated or restarted.  See handle_seccomp_event().  */
 	bool restore_sysarg1_after_sigsys;
 
+	/* True during that synthesized sysexit: the kernel didn't perform
+	 * the current syscall, handle_seccomp_event() takes care of it
+	 * right after.  */
+	bool sysexit_from_sigsys;
+
 	/* Context used to collect all the temporary dynamic memory
 	 * allocations.  */
 	TALLOC_CTX *ctx;

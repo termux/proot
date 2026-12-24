@@ -1,8 +1,36 @@
 #include <errno.h>          /* E*, */
+#include <signal.h>         /* SIGSYS, */
 #include <sys/sysmacros.h>  /* major, minor, */
 
 #include "tracee/statx.h"
 #include "tracee/mem.h"
+
+/**
+ * Tell whether the kernel didn't perform the statx(2) that @tracee is
+ * leaving, since the outer seccomp policy raised SIGSYS instead.  Kernels
+ * report the exit stage in this case too, with the registers @tracee made
+ * this syscall with, then they deliver the signal.
+ */
+static bool is_statx_canceled(const Tracee *tracee)
+{
+	int result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
+
+	/* This isn't a result, but the number of the syscall on x86, and
+	 * the first argument on ARM.  */
+	if (tracee->sysexit_from_sigsys || result > 0)
+		return true;
+
+#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
+	/* Descriptor 0 looks like a success.  */
+	if (result == 0 && (int) peek_reg(tracee, ORIGINAL, SYSARG_1) == 0) {
+		unsigned long long signals;
+
+		return (read_proc_status_field(tracee->pid, "SigPnd: %llx", &signals)
+			&& (signals & (1ULL << (SIGSYS - 1))) != 0);
+	}
+#endif
+	return false;
+}
 
 int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 	RegVersion regVersion = from_sigsys ? CURRENT : ORIGINAL;
@@ -25,6 +53,13 @@ int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 		int result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
 
 		if (result < 0 && result != -ENOSYS && result != -EPERM)
+			return result;
+
+		/* There's no answer yet: handle_seccomp_event() is about
+		 * to emulate this syscall.  Don't do it twice: extensions
+		 * may chain another syscall, and it needs what is in the
+		 * register of the result, see above.  */
+		if (is_statx_canceled(tracee))
 			return result;
 	}
 

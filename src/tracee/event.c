@@ -936,7 +936,9 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 				 * Execute exit handler now if seccomp triggered sysexit skip.  */
 				if (!IS_IN_SYSENTER(tracee)) {
 					VERBOSE(tracee, 1, "Handling syscall exit from SIGSYS");
+					tracee->sysexit_from_sigsys = true;
 					translate_syscall(tracee);
+					tracee->sysexit_from_sigsys = false;
 					/* The synthesized sysexit above runs the regular
 					 * sysexit handlers; for fully-emulated calls (e.g.
 					 * setresgid) those poke SYSARG_RESULT.  On ARM/ARM64
