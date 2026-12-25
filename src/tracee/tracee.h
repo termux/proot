@@ -371,6 +371,19 @@ typedef struct tracee {
 	 * loader temp file, but we want it to point to the actual program name. */
 	word_t execfn_addr;
 
+	/* What the loader puts in the ELF auxiliary vectors of the program
+	 * it starts, and the size of their words: the ones the kernel keeps
+	 * describe the loader itself, see create_auxv_file().  This size is
+	 * 0 if the program wasn't started by the loader.  */
+	struct {
+		size_t word_size;
+		word_t phdr;
+		word_t phent;
+		word_t phnum;
+		word_t entry;
+		word_t base;
+	} program_auxv;
+
 	/* fd the tracee used to open /proc/self/auxv, tracked so that read()
 	 * calls on it can have AT_EXECFN patched (fallback for kernels < 6.4
 	 * that don't support prctl(PR_GET_AUXV)). -1 when not active. */
@@ -380,6 +393,13 @@ typedef struct tracee {
 	 * descriptor it returns to be remembered at the exit stage, see
 	 * remember_fd_path().  NULL when there's nothing to remember.  */
 	char *opened_guest_path;
+
+	/* Path of the file opened in lieu of "/proc/<PID>/auxv" by the
+	 * open(2)-like syscall being made, see maybe_replace_auxv().  This
+	 * file is removed at the exit stage.  It doesn't belong to @ctx,
+	 * which any other tracee may flush before the kernel opens it (see
+	 * get_tracee()).  NULL when there's none.  */
+	char *opened_auxv_file;
 
 	/* True while the openat(2) this tracee is entering is the one
 	 * PRoot made of an openat2(2), at its sysenter stage or once the

@@ -668,6 +668,9 @@ void translate_syscall_exit(Tracee *tracee)
 			TALLOC_FREE(tracee->opened_guest_path);
 		}
 
+		/* See maybe_replace_auxv().  */
+		TALLOC_FREE(tracee->opened_auxv_file);
+
 		if ((int) syscall_result < 0)
 			goto end;
 		if (tracee->execfn_addr == 0)

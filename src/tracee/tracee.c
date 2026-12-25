@@ -1176,6 +1176,7 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	 * to reach.  The child runs in user-space from its first stop on,
 	 * so its next stop is due to its next filtered syscall.  */
 	child->execfn_addr = parent->execfn_addr;
+	child->program_auxv = parent->program_auxv;
 	child->auxv_fd = parent->auxv_fd;
 	child->no_new_privs = parent->no_new_privs;
 	child->seen_execve = parent->seen_execve;

@@ -84,6 +84,24 @@ end:
 }
 
 /**
+ * Remove the binding made by bind_proc_pid_auxv() for the program that
+ * @tracee executed before, if any.
+ */
+static void unbind_proc_pid_auxv(const Tracee *tracee)
+{
+	const char *guest_path;
+	Binding *binding;
+
+	guest_path = talloc_asprintf(tracee->ctx, "/proc/%d/auxv", tracee->pid);
+	if (guest_path == NULL)
+		return;
+
+	binding = get_binding(tracee, GUEST, guest_path);
+	if (binding != NULL && compare_paths(binding->guest.path, guest_path) == PATHS_ARE_EQUAL)
+		free_binding(tracee, binding);
+}
+
+/**
  * Bind content of @vectors over /proc/{@ptracee->pid}/auxv.  This
  * function returns -1 if an error occurred, otherwise 0.
  */
@@ -110,13 +128,6 @@ static int bind_proc_pid_auxv(const Tracee *ptracee)
 	if (guest_path == NULL)
 		return -1;
 
-	/* Remove binding to this path, if any.  It contains ELF
-	 * auxiliary vectors of the previous execve(2).  */
-	binding = get_binding(ptracee, GUEST, guest_path);
-	if (binding != NULL && compare_paths(binding->guest.path, guest_path) == PATHS_ARE_EQUAL) {
-		free_binding(ptracee, binding);
-	}
-
 	host_path = create_temp_file(ptracee->ctx, "auxv");
 	if (host_path == NULL)
 		return -1;
@@ -125,7 +136,8 @@ static int bind_proc_pid_auxv(const Tracee *ptracee)
 	if (status < 0)
 		return -1;
 
-	/* Note: this binding will be removed once ptracee gets freed.  */
+	/* Note: this binding will be removed once ptracee gets freed,
+	 * or executes another program.  */
 	binding = insort_binding3(ptracee, ptracee->life_context, host_path, guest_path);
 	if (binding == NULL)
 		return -1;
@@ -323,6 +335,16 @@ static int transfer_load_script(Tracee *tracee)
 				  + tracee->load_info->mappings[0].addr;
 	statement->start.at_execfn = string3_address;
 
+	/* Remember these values for create_auxv_file().  As natively,
+	 * there's no base address without an ELF interpreter.  */
+	tracee->program_auxv.word_size = sizeof_word(tracee);
+	tracee->program_auxv.phdr  = statement->start.at_phdr;
+	tracee->program_auxv.phent = statement->start.at_phent;
+	tracee->program_auxv.phnum = statement->start.at_phnum;
+	tracee->program_auxv.entry = statement->start.at_entry;
+	tracee->program_auxv.base  = (tracee->load_info->interp == NULL ? 0
+				: tracee->load_info->interp->mappings[0].addr);
+
 	cursor += LOAD_STATEMENT_SIZE(*statement, start);
 
 	/* Sanity check.  */
@@ -424,6 +446,11 @@ void translate_execve_exit(Tracee *tracee)
 #endif
 
 	if (tracee->skip_proot_loader) {
+		if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) >= 0) {
+			unbind_proc_pid_auxv(tracee);
+			tracee->program_auxv.word_size = 0;
+		}
+
 		tracee->restore_original_regs = false;
 		tracee->seen_execve = true;
 		return;
@@ -494,6 +521,8 @@ void translate_execve_exit(Tracee *tracee)
 	 * close(2), see remember_fd_path().  */
 	forget_fd_path(tracee->pid, -1);
 	unshare_netlink_fds_after_execve(tracee);
+
+	unbind_proc_pid_auxv(tracee);
 
 	/* Execve happened; commit the new "/proc/self/exe".  */
 	if (tracee->new_exe != NULL) {

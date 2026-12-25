@@ -74,6 +74,7 @@
 #include "syscall/heap.h"
 #include "extension/extension.h"
 #include "execve/execve.h"
+#include "execve/auxv.h"
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
 #include "tracee/mem.h"
@@ -2700,6 +2701,63 @@ static void maybe_redirect_userns_file(Tracee *tracee, Reg reg, int flags)
 }
 
 /**
+ * Give @tracee the right ELF auxiliary vectors when it opens the file
+ * "/proc/<PID>/auxv" of another program executed by PRoot, as debuggers
+ * do once they are attached to it: see create_auxv_file().  @path is the
+ * one @tracee asked for, @reg holds it in its host form, @flags are the
+ * open flags.
+ *
+ * @tracee finds its own vectors on its stack, and what it reads from
+ * "/proc/self/auxv" is adjusted at the exit stage of read(2).
+ */
+static void maybe_replace_auxv(Tracee *tracee, const char *path, Reg reg, word_t flags)
+{
+	char host_path[PATH_MAX];
+	const Tracee *program;
+	const char *name;
+	int length;
+	int pid;
+
+	TALLOC_FREE(tracee->opened_auxv_file);
+
+	/* Spare all other files the cost of what follows.  */
+	name = strrchr(path, '/');
+	name = (name == NULL ? path : name + 1);
+	if (strcmp(name, "auxv") != 0)
+		return;
+
+	if ((flags & (O_ACCMODE | O_PATH)) != O_RDONLY)
+		return;
+
+	if (get_sysarg_path(tracee, host_path, reg) < 0)
+		return;
+
+	length = 0;
+	if (   sscanf(host_path, "/proc/%d/auxv%n", &pid, &length) != 1
+	    || length == 0
+	    || host_path[length] != '\0'
+	    || pid == tracee->pid)
+		return;
+
+	program = get_tracee(tracee, pid, false);
+	if (program == NULL)
+		return;
+
+	tracee->opened_auxv_file = create_auxv_file(tracee, program);
+	if (tracee->opened_auxv_file == NULL)
+		return;
+
+	if (set_sysarg_path(tracee, tracee->opened_auxv_file, reg) < 0) {
+		TALLOC_FREE(tracee->opened_auxv_file);
+		return;
+	}
+
+	/* This file is of no use once opened.  */
+	tracee->sysexit_pending = true;
+	tracee->restart_how = PTRACE_SYSCALL;
+}
+
+/**
  * Translate the input arguments of the current @tracee's syscall in the
  * @tracee->pid process area. This function sets @tracee->status to
  * -errno if an error occured from the tracee's point-of-view (EFAULT
@@ -3627,8 +3685,10 @@ int translate_syscall_enter(Tracee *tracee)
 
 		status = translate_open_path(tracee, AT_FDCWD, path, SYSARG_1, flags,
 					     (flags & O_PATH) != 0);
-		if (status >= 0)
+		if (status >= 0) {
 			maybe_redirect_userns_file(tracee, SYSARG_1, flags);
+			maybe_replace_auxv(tracee, path, SYSARG_1, flags);
+		}
 		break;
 
 	case PR_fchownat:
@@ -3791,8 +3851,10 @@ int translate_syscall_enter(Tracee *tracee)
 		}
 
 		status = translate_open_path(tracee, dirfd, path, SYSARG_2, flags, remember);
-		if (status >= 0)
+		if (status >= 0) {
 			maybe_redirect_userns_file(tracee, SYSARG_2, flags);
+			maybe_replace_auxv(tracee, path, SYSARG_2, flags);
+		}
 		break;
 	}
 

@@ -23,11 +23,12 @@
 #include <linux/auxvec.h>  /* AT_*,  */
 #include <assert.h>        /* assert(3),  */
 #include <errno.h>         /* E*,  */
-#include <unistd.h>        /* write(3), close(3), */
+#include <unistd.h>        /* read(2), write(2), close(2), geteuid(2), fchown(2), */
 #include <sys/types.h>     /* open(2), */
-#include <sys/stat.h>      /* open(2), */
+#include <sys/stat.h>      /* open(2), fstat(2), */
 #include <fcntl.h>         /* open(2), */
 #include <stdint.h>        /* uint*_t, */
+#include <stdio.h>         /* snprintf(3), */
 #include <string.h>        /* memcpy(3), */
 #include <sys/uio.h>       /* process_vm_readv(2), struct iovec, */
 
@@ -37,6 +38,7 @@
 #include "tracee/mem.h"
 #include "tracee/reg.h"
 #include "tracee/abi.h"
+#include "path/temp.h"
 #include "arch.h"
 #include "build.h"         /* HAVE_PROCESS_VM, */
 
@@ -250,13 +252,31 @@ ElfAuxVector *fetch_elf_aux_vectors(const Tracee *tracee, word_t address)
 }
 
 /**
- * Store @value as the @index-th word of @data, an array of words of
- * the @tracee's ABI.
+ * Return the @index-th word of @data, an array of words of @word_size
+ * bytes.
  */
-static void store_word(const Tracee *tracee, uint8_t *data, size_t index, word_t value)
+static word_t load_word(size_t word_size, const uint8_t *data, size_t index)
 {
-	const size_t word_size = sizeof_word(tracee);
+	word_t value;
 
+	if (word_size == sizeof(uint32_t)) {
+		uint32_t value32;
+
+		memcpy(&value32, &data[index * word_size], sizeof(value32));
+		value = value32;
+	}
+	else
+		memcpy(&value, &data[index * word_size], sizeof(value));
+
+	return value;
+}
+
+/**
+ * Store @value as the @index-th word of @data, an array of words of
+ * @word_size bytes.
+ */
+static void store_word(size_t word_size, uint8_t *data, size_t index, word_t value)
+{
 	if (word_size == sizeof(uint32_t)) {
 		uint32_t value32 = value;
 
@@ -287,12 +307,118 @@ int push_elf_aux_vectors(Tracee *tracee, ElfAuxVector *vectors, word_t address)
 		return -ENOMEM;
 
 	for (i = 0; i < nb_vectors - 1; i++) {
-		store_word(tracee, data, 2 * i, vectors[i].type);
-		store_word(tracee, data, 2 * i + 1, vectors[i].value);
+		store_word(word_size, data, 2 * i, vectors[i].type);
+		store_word(word_size, data, 2 * i + 1, vectors[i].value);
 	}
 
-	store_word(tracee, data, 2 * i, AT_NULL);
-	store_word(tracee, data, 2 * i + 1, 0);
+	store_word(word_size, data, 2 * i, AT_NULL);
+	store_word(word_size, data, 2 * i + 1, 0);
 
 	return write_data(tracee, address, data, 2 * nb_vectors * word_size);
+}
+
+/**
+ * Create a file with the ELF auxiliary vectors of the given @program,
+ * formatted as in "/proc/<PID>/auxv".  The ones the kernel shows there
+ * describe the loader, since this is what it executed: a debugger that
+ * attaches to @program would neither find where it lies in memory, nor
+ * its shared libraries.  They are the kernel's own ones nonetheless,
+ * where only the values the loader changes are replaced: the vectors in
+ * the memory of @program can't be used, it may have moved or overwritten
+ * them since it was started.  This function returns NULL if there's
+ * nothing to replace or if an error occurred, otherwise the path to this
+ * file, that is removed once this path (attached to @context) is freed.
+ */
+char *create_auxv_file(TALLOC_CTX *context, const Tracee *program)
+{
+	const size_t word_size = program->program_auxv.word_size;
+	uint8_t data[1024]; /* 1024 > sizeof(mm_struct.saved_auxv) */
+	char *file_path;
+	char proc_path[64]; /* 64 > sizeof("/proc//auxv") + sizeof(#ULONG_MAX) */
+	struct stat stat;
+	ssize_t status;
+	ssize_t size;
+	size_t i;
+	int fd;
+
+	/* The kernel executed @program itself.  */
+	if (word_size == 0)
+		return NULL;
+
+	(void) snprintf(proc_path, sizeof(proc_path), "/proc/%d/auxv", program->pid);
+	fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return NULL;
+
+	size = read(fd, data, sizeof(data));
+	if (size > 0 && fstat(fd, &stat) < 0)
+		size = -1;
+	(void) close(fd);
+	if (size <= 0)
+		return NULL;
+
+	for (i = 0; (i + 2) * word_size <= (size_t) size; i += 2) {
+		const word_t type = load_word(word_size, data, i);
+		word_t value;
+
+		if (type == AT_NULL)
+			break;
+
+		switch (type) {
+		case AT_PHDR:
+			value = program->program_auxv.phdr;
+			break;
+
+		case AT_PHENT:
+			value = program->program_auxv.phent;
+			break;
+
+		case AT_PHNUM:
+			value = program->program_auxv.phnum;
+			break;
+
+		case AT_ENTRY:
+			value = program->program_auxv.entry;
+			break;
+
+		case AT_BASE:
+			value = program->program_auxv.base;
+			break;
+
+		case AT_EXECFN:
+			value = program->execfn_addr;
+			break;
+
+		default:
+			continue;
+		}
+
+		store_word(word_size, data, i + 1, value);
+	}
+
+	file_path = (char *) create_temp_file(context, "auxv");
+	if (file_path == NULL)
+		return NULL;
+
+	fd = open(file_path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		goto error;
+
+	/* The user of @program can read the original.  This one belongs to
+	 * the user of PRoot, which can be root.  */
+	status = 0;
+	if (stat.st_uid != geteuid())
+		status = fchown(fd, stat.st_uid, stat.st_gid);
+
+	if (status == 0)
+		status = write(fd, data, size);
+	(void) close(fd);
+	if (status != size)
+		goto error;
+
+	return file_path;
+
+error:
+	talloc_free(file_path);
+	return NULL;
 }
