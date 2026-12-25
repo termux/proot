@@ -54,6 +54,7 @@ struct load_statement {
 			word_t at_phnum;
 			word_t at_entry;
 			word_t at_execfn;
+			word_t ptracer;
 		} start;
 	};
 } PACKED;

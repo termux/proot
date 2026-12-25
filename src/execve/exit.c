@@ -27,7 +27,7 @@
 #include <string.h>     /* strlen(3), strerror(3), */
 #include <strings.h>    /* bzero(3), */
 #include <signal.h>     /* kill(2), SIG*, */
-#include <unistd.h>     /* write(2), */
+#include <unistd.h>     /* read(2), write(2), getpid(2), */
 #include <errno.h>      /* E*, */
 
 #include "execve/execve.h"
@@ -147,6 +147,39 @@ static int bind_proc_pid_auxv(const Tracee *ptracee)
 	talloc_reparent(ptracee->ctx, binding, host_path);
 
 	return 0;
+}
+
+/**
+ * Get the PID that the programs started by the loader have to declare
+ * as their ptracer, 0 if none.
+ *
+ * With its "ptrace_scope" set to 1, the Yama security module lets only
+ * the ancestors of a process access its memory.  A debugger attached to
+ * a running program isn't one of them: PRoot emulates its ptrace(2)
+ * requests, but the kernel refuses "/proc/<PID>/mem" to it, which is all
+ * recent versions of GDB use.  The declared ptracer and its descendants
+ * are allowed too, that is PRoot and the processes it already gives
+ * ptrace(2) access to each other, nothing more.
+ */
+static pid_t get_declared_ptracer(void)
+{
+	static pid_t ptracer = -1;
+	char scope = '\0';
+	int fd;
+
+	if (ptracer != -1)
+		return ptracer;
+
+	/* This file doesn't exist without Yama, as on Android.  */
+	fd = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, &scope, 1) != 1)
+			scope = '\0';
+		(void) close(fd);
+	}
+
+	ptracer = (scope == '1' ? getpid() : 0);
+	return ptracer;
 }
 
 /**
@@ -334,6 +367,7 @@ static int transfer_load_script(Tracee *tracee)
 	statement->start.at_phdr  = ELF_FIELD(tracee->load_info->elf_header, phoff)
 				  + tracee->load_info->mappings[0].addr;
 	statement->start.at_execfn = string3_address;
+	statement->start.ptracer = get_declared_ptracer();
 
 	/* Remember these values for create_auxv_file().  As natively,
 	 * there's no base address without an ELF interpreter.  */

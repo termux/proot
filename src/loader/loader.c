@@ -245,6 +245,10 @@ void _start(void *cursor)
 			name = basename(stmt->start.at_execfn);
 			SYSCALL(PRCTL, 3, PR_SET_NAME, name, 0);
 
+			/* See get_declared_ptracer().  */
+			if (stmt->start.ptracer != 0)
+				SYSCALL(PRCTL, 3, PR_SET_PTRACER, stmt->start.ptracer, 0);
+
 			if (unlikely(traced))
 				SYSCALL(EXECVE, 6, 1,
 					stmt->start.stack_pointer,

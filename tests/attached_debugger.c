@@ -1,5 +1,6 @@
 /* Attach to a running program as a debugger does, then check what
- * "/proc/<PID>/auxv" tells about it.
+ * "/proc/<PID>/auxv" and "/proc/<PID>/mem" tell about it.  The debugger
+ * is a sibling of this program, not one of its ancestors.
  *
  * attached_debugger started PROGRAM
  *	PROGRAM was just executed.
@@ -37,7 +38,10 @@ static const unsigned long types[] = {
 struct report {
 	pid_t pid;
 	unsigned long values[NB_TYPES];
+	const volatile int *marker;
 };
+
+static volatile int marker;
 
 /* Known value for GDB.  */
 __attribute__((used)) static volatile int answer = 1234;
@@ -46,7 +50,7 @@ __attribute__((used)) static volatile int answer = 1234;
 /* The relocations of these pointers lie before the code, which moves the
  * entry point.  */
 __attribute__((used)) static const volatile void *padding[65536] = {
-	[0 ... 65535] = &answer
+	[0 ... 65535] = &marker
 };
 #endif
 
@@ -87,7 +91,10 @@ static void run_program(char *argv[])
 			fail("prctl(PDEATHSIG)");
 	}
 
+	marker = getpid();
+
 	report.pid = getpid();
+	report.marker = &marker;
 	for (i = 0; i < NB_TYPES; i++)
 		report.values[i] = getauxval(types[i]);
 
@@ -132,7 +139,52 @@ static void check_auxv(const struct report *report)
 	}
 }
 
-static void run_debugger(int input)
+/* Whether a process has to be allowed to access the memory of another one
+ * that isn't one of its descendants.  */
+static int is_mem_restricted(void)
+{
+	char scope = '0';
+	int fd;
+
+	fd = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY);
+	if (fd >= 0) {
+		if (read(fd, &scope, 1) != 1)
+			scope = '0';
+		close(fd);
+	}
+
+	return scope != '0';
+}
+
+static void check_mem(const struct report *report)
+{
+	char path[64];
+	int value;
+	int fd;
+
+	sprintf(path, "/proc/%d/mem", report->pid);
+	fd = open(path, O_RDWR);
+	if (fd < 0)
+		fail("open(mem)");
+
+	if (pread64(fd, &value, sizeof(value),
+		    (off64_t) (unsigned long) report->marker) != sizeof(value)) {
+		/* Old kernels, Linux 3.1 for one, check the permission here
+		 * instead of open(2), and let only the tracer they know
+		 * pass: PRoot.  GDB uses ptrace(2) then.  */
+		if (errno == EPERM)
+			return;
+		fail("pread(mem)");
+	}
+	close(fd);
+
+	if (value != report->pid) {
+		fprintf(stderr, "memory: %d instead of %d\n", value, report->pid);
+		exit(EXIT_FAILURE);
+	}
+}
+
+static void run_debugger(const char *mode, int input)
 {
 	struct report report;
 	int status;
@@ -146,6 +198,11 @@ static void run_debugger(int input)
 		fail("waitpid()");
 
 	check_auxv(&report);
+
+	/* A process declares its ptracer to Yama when it executes a
+	 * program, the ones it makes don't inherit it.  */
+	if (strcmp(mode, "forked") != 0 || !is_mem_restricted())
+		check_mem(&report);
 
 	if (ptrace(PTRACE_DETACH, report.pid, NULL, NULL) < 0)
 		fail("ptrace(DETACH)");
@@ -215,7 +272,7 @@ int main(int argc, char *argv[])
 	if (debugger < 0)
 		fail("fork()");
 	if (debugger == 0)
-		run_debugger(pipe_fds[0]);
+		run_debugger(argv[1], pipe_fds[0]);
 
 	if (waitpid(debugger, &status, 0) != debugger)
 		fail("waitpid(debugger)");

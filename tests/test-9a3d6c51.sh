@@ -8,6 +8,9 @@ fi
 # one, GDB found neither its position independent code nor its libraries.
 # It kept the vectors of the former program too, if this one executed another
 # program once the debugger was detached.
+#
+# Moreover, the Yama security module refused "/proc/<PID>/mem" to a debugger
+# that wasn't an ancestor of the program.
 
 DIR=${TMPDIR:?}/$(mcookie)
 SCRIPT_DIR=$(dirname "$0")
@@ -42,10 +45,7 @@ if compile "${DIR}/m32" -m32 && { "${DIR}/m32" >/dev/null 2>&1; [ $? -eq 1 ]; };
     check "${DIR}/m32"
 fi
 
-# The Yama security module doesn't let GDB access the memory of a program it
-# didn't start.
-YAMA=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || true)
-if [ "${YAMA:-0}" -eq 0 ] && [ -n "$(which gdb)" ] && [ -n "$(which sleep)" ]; then
+if [ -n "$(which gdb)" ] && [ -n "$(which sleep)" ]; then
     cat > "${DIR}/attach.sh" <<'EOF'
 "$1/native" program started > "$1/report" &
 while [ ! -s "$1/report" ]; do
