@@ -47,17 +47,30 @@ fi
 
 check ${PROOT} ${PROOT}
 
-# Without /proc, PRoot can't tell a zombie from a living process.  It also
-# needs a separate loader to run anything inside another PRoot.  This part
-# can't work on the kernels that don't tell a tracer the PID of a new
-# process: PRoot has to look for this process in /proc there.
+# Android hides the processes that can't be traced in /proc.  Before Linux
+# 4.10, this is the case of the dead ones, which were then taken for
+# living ones.  Without any /proc, no process can be seen there, whatever
+# the kernel is: PRoot has to use process_vm_readv(2) in both cases, if the
+# kernel has it.
+#
+# PRoot also needs a separate loader to run anything inside another PRoot
+# then.  This part can't work on the kernels that don't tell a tracer the
+# PID of a new process: PRoot has to look for this process in /proc there.
+#
+# Never try this on Android.  A nested PRoot doesn't start without /proc
+# there, and no program does with Android 8: each of them crashes, then the
+# program that handles this crash does too, and so on endlessly.
 LOADER=$(dirname "${ROOT_RAW}")/loader/loader
 if [ -x "${LOADER}" ]; then
     export PROOT_LOADER="${LOADER}"
 fi
 
-if ${PROOT} -b "${DIR}/empty:/proc" ${PROOT} true; then
-    timeout -s KILL 60 ${PROOT} -b "${DIR}/empty:/proc" ${PROOT} "${DIR}/new_children"
+if [ ! -x /system/bin/sh ] && ${PROOT} -b "${DIR}/empty:/proc" ${PROOT} true; then
+    if "${DIR}/new_children" probe; then
+        check ${PROOT} -b "${DIR}/empty:/proc" ${PROOT}
+    else
+        timeout -s KILL 60 ${PROOT} -b "${DIR}/empty:/proc" ${PROOT} "${DIR}/new_children"
+    fi
 fi
 
 rm -rf "${DIR}"

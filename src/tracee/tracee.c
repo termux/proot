@@ -34,11 +34,13 @@
 #include <signal.h>     /* kill(2), SIGKILL, */
 #include <sys/ptrace.h> /* ptrace(2), PTRACE_*, */
 #include <sys/wait.h>   /* waitid(2), */
+#include <sys/uio.h>    /* process_vm_readv(2), struct iovec, */
 #include <sys/syscall.h> /* SYS_tgkill, */
 #include <errno.h>      /* E*, */
 #include <time.h>       /* clock_gettime(2), */
 #include <inttypes.h>   /* PRI*, */
 
+#include "build.h"         /* HAVE_PROCESS_VM, */
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
 #include "tracee/mem.h"
@@ -528,13 +530,37 @@ bool read_proc_status_field(pid_t pid, const char *format, ...)
  */
 static bool is_dead(pid_t pid)
 {
+#if defined(HAVE_PROCESS_VM)
+	struct iovec remote;
+	struct iovec local;
+	char byte;
+#endif
 	char state;
 
 	if (read_proc_status_field(pid, "State: %c", &state))
 		return (state == 'Z' || state == 'X' || state == 'x');
 
-	/* Either this process doesn't exist anymore or there's no /proc,
-	 * where a zombie can't be told from a living process.  */
+	/* Either this process doesn't exist anymore, or there's no /proc,
+	 * or this process is hidden there.  Android mounts /proc with
+	 * "hidepid=2", which hides the processes PRoot isn't allowed to
+	 * trace: those that aren't dumpable and, before Linux 4.10, all
+	 * the zombies.  */
+#if defined(HAVE_PROCESS_VM)
+	/* The memory of a zombie is released already, so the kernel
+	 * answers as if there were no such process.  It complains about
+	 * the permissions or about the address if the process is alive;
+	 * there's nothing to read at this address, usually.  */
+	local.iov_base  = &byte;
+	local.iov_len   = sizeof(byte);
+	remote.iov_base = NULL;
+	remote.iov_len  = sizeof(byte);
+
+	if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0 && errno == ESRCH)
+		return true;
+#endif
+
+	/* This syscall may be missing.  A zombie can't be told from a
+	 * living process then.  */
 	return (kill(pid, 0) < 0 && errno == ESRCH);
 }
 

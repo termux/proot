@@ -7,9 +7,13 @@
  * "new_children killed": processes that are killed as soon as the kernel
  * has given their PID, that is, maybe before their parent stops to report
  * them to its tracer.  They are created by a child of this program: a
- * tracer hears of its own children first, this program for instance.  */
+ * tracer hears of its own children first, this program for instance.
+ *
+ * "new_children probe": tell whether process_vm_readv(2) can be used to
+ * know that a process is dead.  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -18,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -127,11 +132,36 @@ static int create_killed_children(void)
 	return EXIT_SUCCESS;
 }
 
+static int probe_dead_child(void)
+{
+	char byte;
+	struct iovec local  = { .iov_base = &byte, .iov_len = 1 };
+	struct iovec remote = { .iov_base = NULL,  .iov_len = 1 };
+	siginfo_t info;
+	int i = -1;
+	pid_t pid;
+
+	pid = create_process(fork, 0);
+	CHECK(pid > 0);
+	CHECK(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0);
+
+#ifdef SYS_process_vm_readv
+	/* The C library may lack this function.  */
+	if (syscall(SYS_process_vm_readv, (long) pid, &local, 1L, &remote, 1L, 0L) < 0
+	    && errno == ESRCH)
+		return EXIT_SUCCESS;
+#endif
+	return EXIT_FAILURE;
+}
+
 int main(int argc, char *argv[])
 {
 	int status;
 	int i = -1;
 	pid_t pid;
+
+	if (argc >= 2 && strcmp(argv[1], "probe") == 0)
+		return probe_dead_child();
 
 	if (argc < 2 || strcmp(argv[1], "killed") != 0)
 		return create_children();
