@@ -255,6 +255,7 @@ int translate_ptrace_exit(Tracee *tracee)
 
 	case PTRACE_DETACH:
 		detach_from_ptracer(ptracee);
+		forced_signal = (int) data;
 		status = 0;
 		break;  /* Restart the ptracee.  */
 

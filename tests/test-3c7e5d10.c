@@ -2,6 +2,9 @@
  * syscalls that PRoot is interested in, and waited forever if this
  * process made other ones.
  *
+ * And PTRACE_DETACH delivered the last signal of the process instead of
+ * the one the tracer had chosen.
+ *
  * Nothing here is specific to PRoot, Linux alone behaves this way.  */
 
 #define _GNU_SOURCE
@@ -135,6 +138,42 @@ static void anywhere(void)
 	}
 }
 
+static void detached(void)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		while (1)
+			pause();
+	}
+	usleep(DELAY);
+
+	/* It doesn't get the SIGSTOP...  */
+	attach(pid);
+	CHECK(ptrace(PTRACE_DETACH, pid, NULL, NULL) == 0);
+	usleep(DELAY);
+	CHECK(waitpid(pid, &status, WNOHANG | WUNTRACED) == 0);
+
+	/* ... nor a signal that the tracer doesn't pass on...  */
+	attach(pid);
+	CHECK(ptrace(PTRACE_CONT, pid, NULL, NULL) == 0);
+	CHECK(kill(pid, SIGUSR1) == 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGUSR1);
+	CHECK(ptrace(PTRACE_DETACH, pid, NULL, NULL) == 0);
+	usleep(DELAY);
+	CHECK(waitpid(pid, &status, WNOHANG | WUNTRACED) == 0);
+
+	/* ... but the one that it sends.  */
+	attach(pid);
+	CHECK(ptrace(PTRACE_DETACH, pid, NULL, (void *) SIGUSR2) == 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR2);
+}
+
 /* Return the status of the case run by the process @pid, which is killed
  * if it is blocked.  All the cases together have 30 seconds.  */
 static int wait_case(pid_t pid)
@@ -160,7 +199,7 @@ static int wait_case(pid_t pid)
 int main(void)
 {
 	void (*const cases[])(void) = {
-		all_syscalls, anywhere,
+		all_syscalls, anywhere, detached,
 	};
 	const size_t nb_cases = sizeof(cases) / sizeof(cases[0]);
 	int failed = 0;
