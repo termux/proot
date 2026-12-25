@@ -195,7 +195,10 @@ int translate_ptrace_exit(Tracee *tracee)
 		 * necessarily have stopped by the completion of this
 		 * call.
 		 *
-		 * -- man 2 ptrace.  */
+		 * -- man 2 ptrace.
+		 *
+		 * The seccomp acceleration can't be disabled right now,
+		 * see handle_ptracee_event().  */
 		kill(pid, SIGSTOP);
 
 		return 0;

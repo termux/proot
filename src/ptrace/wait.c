@@ -681,6 +681,17 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 			/* Fall through.  */
 		default:
 			PTRACEE.tracing_started = true;
+
+			/* Disable the seccomp acceleration, as for the
+			 * TRACEME request, if this ptracee was attached: its
+			 * ptracer may be interested in any syscall.  This is
+			 * done now because it could have been anywhere in a
+			 * syscall when it was attached, and the remaining
+			 * stops of this syscall depend on the way it was
+			 * restarted.  A process that receives a signal isn't
+			 * in a syscall.  */
+			if (ptracee->seccomp == ENABLED)
+				ptracee->seccomp = DISABLED;
 			break;
 		}
 	}
