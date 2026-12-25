@@ -780,14 +780,18 @@ void hold_child(Tracee *child, int event)
  * Send SIGSTOP to @child unless it is stopped already, even if PRoot
  * wasn't told about it so far.  This has no effect if the first one is
  * still pending.  If @child is stopped by the first one in the meantime,
- * it will stop once more: PRoot ignores the SIGSTOPs it has sent.
+ * it will stop once more: PRoot ignores the SIGSTOPs it has sent.  This
+ * function returns false if @child doesn't exist anymore, otherwise
+ * true.
  */
-static void stop_child(const Tracee *child)
+static bool stop_child(const Tracee *child)
 {
 	siginfo_t info;
 
-	if (ptrace(PTRACE_GETSIGINFO, child->pid, NULL, &info) < 0 && errno == ESRCH)
-		(void) syscall(SYS_tkill, child->pid, SIGSTOP);
+	if (ptrace(PTRACE_GETSIGINFO, child->pid, NULL, &info) == 0 || errno != ESRCH)
+		return true;
+
+	return (syscall(SYS_tkill, child->pid, SIGSTOP) == 0 || errno != ESRCH);
 }
 
 /**
@@ -798,7 +802,7 @@ static void stop_child(const Tracee *child)
  */
 static void await_first_stop(Tracee *child)
 {
-	stop_child(child);
+	(void) stop_child(child);
 
 	child->is_first_stop_awaited = true;
 	nb_awaited_stops++;
@@ -827,11 +831,15 @@ bool stop_awaited_children(void)
 		return false;
 
 	LIST_FOREACH(child, &tracees, link) {
-		if (child->is_first_stop_awaited)
-			stop_child(child);
+		/* This child may have died before PRoot knew its parent,
+		 * see is_still_traced().  Its PID mustn't be used once it
+		 * is free: the next process that is given this PID isn't
+		 * necessarily a tracee.  */
+		if (child->is_first_stop_awaited && !stop_child(child))
+			end_first_stop_wait(child);
 	}
 
-	return true;
+	return (nb_awaited_stops != 0);
 }
 
 /**
