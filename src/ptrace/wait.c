@@ -277,17 +277,15 @@ void interrupt_wait(Tracee *ptracer)
 }
 
 /**
- * Tell whether the SIGSTOP that has stopped @tracee was sent by PRoot to
- * interrupt a syscall, see interrupt_wait() for instance.
+ * Tell whether the SIGSTOP that has stopped @tracee was sent by PRoot:
+ * to interrupt a syscall, see interrupt_wait() for instance, or to trace
+ * a new tracee, see await_first_stop().
  */
-static bool is_interrupted_by_proot(const Tracee *tracee)
+bool is_stopped_by_proot(const Tracee *tracee)
 {
 	siginfo_t siginfo;
 
-	/* The first SIGSTOP of a new process is ignored too, but it is
-	 * sent by the kernel.  */
-	if (   tracee->sigstop != SIGSTOP_IGNORED
-	    || ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &siginfo) < 0)
+	if (ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &siginfo) < 0)
 		return false;
 
 	/* The sender is unknown from another PID namespace.  */
@@ -688,8 +686,11 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 				}
 				PTRACEE.is_attaching = false;
 			}
-			/* Its ptracer must not see this one.  */
-			else if (is_interrupted_by_proot(ptracee))
+			/* Its ptracer must not see this one, unless it is
+			 * the first stop of a new process: it stands for
+			 * the SIGSTOP of the kernel then, whether both were
+			 * merged or not.  */
+			else if (ptracee->last_restart_how != 0 && is_stopped_by_proot(ptracee))
 				return false;
 			/* Fall through.  */
 		default:

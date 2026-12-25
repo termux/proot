@@ -338,6 +338,25 @@ static void check_architecture(Tracee *tracee)
 }
 
 /**
+ * Tell whether @tracee has to remain stopped by the given event
+ * (@tracee_status) until PRoot knows its parent, see hold_child().  The
+ * first event of a new tracee is usually a SIGSTOP, but SIGCONT cancels
+ * it: when the process or the group a new tracee belongs to gets this
+ * signal, its first event can be any other one.
+ */
+static bool has_to_be_held(const Tracee *tracee, int tracee_status)
+{
+	int event = (tracee_status & 0xfff00) >> 8;
+
+	/* It can't be helped anymore if it is exiting, and its syscalls
+	 * are reported only once PRoot has restarted it.  */
+	return (tracee->exe == NULL
+		&& WIFSTOPPED(tracee_status)
+		&& event != (SIGTRAP | PTRACE_EVENT_EXIT << 8)
+		&& event != (SIGTRAP | 0x80));
+}
+
+/**
  * Wait then handle any event from any tracee.  This function returns
  * the exit status of the last terminated program.
  */
@@ -446,19 +465,21 @@ int event_loop()
 		note(NULL, WARNING, SYSTEM, "sigprocmask()");
 
 	while (1) {
-		bool has_held_children;
+		bool has_to_check_again;
 		int tracee_status;
 		Tracee *tracee;
 		int saved_errno;
-		int signal;
 		pid_t pid;
 
 		/* This is the only safe place to free tracees.  */
 		free_terminated_tracees();
 
 		/* Some of them might have been creating a child.  */
-		has_held_children = is_vfork_unkillable && give_up_killed_creators();
+		has_to_check_again = is_vfork_unkillable && give_up_killed_creators();
 		kill_lost_children();
+
+		/* Some others might be running without being traced.  */
+		has_to_check_again |= stop_awaited_children();
 
 		/* Release shadow pipe read ends that are of no use
 		 * anymore.  */
@@ -469,10 +490,9 @@ int event_loop()
 		 * blocked, in which case no event is ever coming.  Once
 		 * waitpid(2) returned, the timer is stopped only if it
 		 * is about to expire: doing so for each event would cost
-		 * two syscalls every time.  This is also how the
-		 * creators of the children that are still held get
-		 * checked again.  */
-		shadow_pipes_start_timer(has_held_children);
+		 * two syscalls every time.  This is also how the new
+		 * children and their creators get checked again.  */
+		shadow_pipes_start_timer(has_to_check_again);
 
 		/* Wait for the next tracee's stop. */
 		pid = waitpid(-1, &tracee_status, __WALL);
@@ -507,27 +527,54 @@ int event_loop()
 
 		tracee->running = false;
 
-		/* Fix up the registers of a new child at its first
-		 * stop (see attach_child()), before anything looks at
-		 * them, its ptracer included.  */
-		if (WIFSTOPPED(tracee_status))
-			restore_child_regs_after_seccomp(tracee);
-
-		status = notify_extensions(tracee, NEW_STATUS, tracee_status, 0);
-		if (status != 0)
+		/* Stop this tracee until PRoot has received the
+		 * EVENT_*FORK|CLONE notification, unless that
+		 * notification came without the child's PID and its
+		 * parent can't go on before the child has run (see
+		 * new_child()).  */
+		if (has_to_be_held(tracee, tracee_status)) {
+			hold_child(tracee, tracee_status);
+			adopt_held_children();
 			continue;
-
-		if (tracee->as_ptracee.ptracer != NULL) {
-			bool keep_stopped = handle_ptracee_event(tracee, tracee_status);
-			if (keep_stopped)
-				continue;
 		}
 
-		signal = handle_tracee_event(tracee, tracee_status);
-		(void) restart_tracee(tracee, signal);
+		if (tracee->is_first_stop_awaited)
+			end_first_stop_wait(tracee);
+
+		dispatch_event(tracee, tracee_status);
 	}
 
 	return last_exit_status;
+}
+
+/**
+ * Let everything that is interested in the current event
+ * (@tracee_status) of the given @tracee handle it, then restart @tracee
+ * unless it has to remain stopped.
+ */
+void dispatch_event(Tracee *tracee, int tracee_status)
+{
+	int signal;
+	int status;
+
+	/* Fix up the registers of a new child at its first stop (see
+	 * attach_child()), before anything looks at them, its ptracer
+	 * included.  */
+	if (WIFSTOPPED(tracee_status))
+		restore_child_regs_after_seccomp(tracee);
+
+	status = notify_extensions(tracee, NEW_STATUS, tracee_status, 0);
+	if (status != 0)
+		return;
+
+	if (tracee->as_ptracee.ptracer != NULL) {
+		bool keep_stopped = handle_ptracee_event(tracee, tracee_status);
+		if (keep_stopped)
+			return;
+	}
+
+	signal = handle_tracee_event(tracee, tracee_status);
+	(void) restart_tracee(tracee, signal);
 }
 
 /**
@@ -806,8 +853,18 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 
 			/* Use the common ptrace flow if seccomp was
 			 * explicitely disabled for this tracee.  */
-			if (tracee->seccomp != ENABLED)
+			if (tracee->seccomp != ENABLED) {
+				/* If the ptrace sysenter stop is the first one
+				 * on this kernel, there was none because the
+				 * syscalls of this tracee weren't traced: it
+				 * is either a new one that was never stopped
+				 * so far (see await_first_stop()), or its
+				 * ptracer single-steps it.  The next stop is
+				 * the sysexit one, so do the work here.  */
+				if (seccomp_after_ptrace_enter)
+					translate_syscall(tracee);
 				break;
+			}
 
 			/* The kernel reports the data the filter returned
 			 * for this syscall, ie. its flags, but PRoot knows
@@ -898,22 +955,10 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			break;
 
 		case SIGSTOP:
-			/* Stop this tracee until PRoot has received
-			 * the EVENT_*FORK|CLONE notification.  */
-			if (tracee->exe == NULL) {
-				hold_child(tracee);
-				signal = -1;
-
-				/* Unless that notification came without
-				 * the child's PID and its parent can't go
-				 * on before the child has run (see
-				 * new_child()).  */
-				adopt_held_children();
-			}
-
 			/* For each tracee, the first SIGSTOP
-			 * is only used to notify the tracer.  */
-			if (tracee->sigstop == SIGSTOP_IGNORED) {
+			 * is only used to notify the tracer.  The ones
+			 * sent by PRoot are never meant for the tracee.  */
+			if (tracee->sigstop == SIGSTOP_IGNORED || is_stopped_by_proot(tracee)) {
 				tracee->sigstop = SIGSTOP_ALLOWED;
 				signal = 0;
 			}

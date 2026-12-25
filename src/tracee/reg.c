@@ -431,6 +431,12 @@ void restore_child_regs_after_seccomp(Tracee *child)
 		return;
 	}
 
+	/* It has its own values in these registers if it wasn't stopped
+	 * before it ran, see hold_child().  */
+	if (peek_reg(child, CURRENT, INSTR_POINTER)
+	    != peek_reg(child, ORIGINAL_SECCOMP_REWRITE, INSTR_POINTER))
+		return;
+
 	for (reg = SYSARG_NUM; reg <= SYSARG_6; reg++) {
 		/* On ARM, SYSARG_1 is also the result register.  */
 		if (reg_offset[reg] != reg_offset[SYSARG_RESULT])

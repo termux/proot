@@ -278,8 +278,16 @@ typedef struct tracee {
 	enum {
 		SIGSTOP_IGNORED = 0,  /* Ignore SIGSTOP (once the parent is known).  */
 		SIGSTOP_ALLOWED,      /* Allow SIGSTOP (once the parent is known).   */
-		SIGSTOP_PENDING,      /* Block SIGSTOP until the parent is unknown.  */
+		SIGSTOP_PENDING,      /* Stopped until the parent is known.          */
 	} sigstop;
+
+	/* The first event of a tracee whose parent is unknown.  It is
+	 * handled once this parent is known, see hold_child().  */
+	int held_event;
+
+	/* True when this tracee has to stop for its syscalls to be
+	 * traced, see await_first_stop().  */
+	bool is_first_stop_awaited;
 
 	/* True if next SIGSYS caused by seccomp should be silently dropped
 	 * without affecting state of any registers.  */
@@ -513,10 +521,12 @@ extern int read_proc_status_ids(pid_t pid, pid_t *tgid, pid_t *ppid, pid_t *trac
 extern Tracee *get_execve_tracee(Tracee *leader);
 extern void resolve_pending_child(Tracee *parent);
 extern void start_forking(Tracee *tracee);
-extern void hold_child(Tracee *child);
+extern void hold_child(Tracee *child, int event);
 extern void adopt_held_children(void);
 extern bool give_up_killed_creators(void);
 extern void kill_lost_children(void);
+extern void end_first_stop_wait(Tracee *child);
+extern bool stop_awaited_children(void);
 extern Tracee *new_dummy_tracee(TALLOC_CTX *context);
 extern void terminate_tracee(Tracee *tracee);
 extern void free_terminated_tracees();

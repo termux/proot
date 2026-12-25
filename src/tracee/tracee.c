@@ -53,6 +53,10 @@
 
 #include "compat.h"
 
+#ifndef __W_STOPCODE
+	#define __W_STOPCODE(sig) ((sig) << 8 | 0x7f)
+#endif
+
 static Tracees tracees;
 
 /* Serial number of the latest fork-like syscall, among all tracees.  */
@@ -69,6 +73,9 @@ static size_t nb_lost_forks;
  * comes, so this has to be shorter.  */
 #define KILLED_CREATORS_INTERVAL_MS 20
 
+/* Number of tracees whose first stop is awaited, see
+ * await_first_stop().  */
+static size_t nb_awaited_stops;
 
 /**
  * Remove @zombie from its parent's list of zombies.  Note: this is a
@@ -115,6 +122,9 @@ static int remove_tracee(Tracee *tracee)
 	 * anybody else.  */
 	if (tracee->is_forking || tracee->pending_child)
 		nb_lost_forks++;
+
+	if (tracee->is_first_stop_awaited)
+		end_first_stop_wait(tracee);
 
 	/* Clean objects that are linked to this tracee's life
 	 * span.  */
@@ -646,6 +656,11 @@ static bool is_pending_child_of(const Tracee *parent, Tracee *child)
 	if (!related)
 		return false;
 
+	/* It has a stack of its own already if it wasn't stopped before
+	 * it ran, see hold_child().  */
+	if (child->held_event != __W_STOPCODE(SIGSTOP))
+		return true;
+
 	/* That still can't tell apart the threads of a process forking
 	 * at the same time, but their children can: the stack a new
 	 * child starts with, untouched until its first stop, is the one
@@ -719,12 +734,78 @@ void start_forking(Tracee *tracee)
 }
 
 /**
- * Keep the new @child stopped until PRoot knows its parent.
+ * Keep the new @child stopped until PRoot knows its parent.  Its first
+ * @event is handled at that time only, see attach_child(): PRoot can't
+ * do anything right as long as it doesn't know what @child inherits.
+ *
+ * Most often this event is the SIGSTOP the kernel sends to any new
+ * tracee, but SIGCONT cancels it.  The first event is then either this
+ * very SIGCONT or, if @child blocks it or if another thread handles it,
+ * the one of its first syscall that is filtered by PRoot.
  */
-void hold_child(Tracee *child)
+void hold_child(Tracee *child, int event)
 {
 	child->sigstop = SIGSTOP_PENDING;
+	child->held_event = event;
 	child->fork_serial = last_fork_serial;
+}
+
+/**
+ * Send SIGSTOP to @child unless it is stopped already, even if PRoot
+ * wasn't told about it so far.  This has no effect if the first one is
+ * still pending.  If @child is stopped by the first one in the meantime,
+ * it will stop once more: PRoot ignores the SIGSTOPs it has sent.
+ */
+static void stop_child(const Tracee *child)
+{
+	siginfo_t info;
+
+	if (ptrace(PTRACE_GETSIGINFO, child->pid, NULL, &info) < 0 && errno == ESRCH)
+		(void) syscall(SYS_tkill, child->pid, SIGSTOP);
+}
+
+/**
+ * Ensure that @child, whose parent is known but which has reported
+ * nothing yet, stops.  Without the seccomp acceleration, the syscalls of
+ * a new tracee are traced only once PRoot has restarted it, and SIGCONT
+ * may have cancelled the SIGSTOP sent by the kernel, see hold_child().
+ */
+static void await_first_stop(Tracee *child)
+{
+	stop_child(child);
+
+	child->is_first_stop_awaited = true;
+	nb_awaited_stops++;
+}
+
+/**
+ * Don't wait for the first stop of @child anymore.
+ */
+void end_first_stop_wait(Tracee *child)
+{
+	child->is_first_stop_awaited = false;
+	nb_awaited_stops--;
+}
+
+/**
+ * Stop again the new children that didn't stop so far, since another
+ * SIGCONT may have cancelled the latest SIGSTOP.  This function returns
+ * true if it has to be called again, even if no event comes in the
+ * meantime.
+ */
+bool stop_awaited_children(void)
+{
+	Tracee *child;
+
+	if (nb_awaited_stops == 0)
+		return false;
+
+	LIST_FOREACH(child, &tracees, link) {
+		if (child->is_first_stop_awaited)
+			stop_child(child);
+	}
+
+	return true;
 }
 
 /**
@@ -814,9 +895,9 @@ bool give_up_killed_creators(void)
  * when one of them calls exit_group(2) or execve(2).  The child would
  * then remain stopped forever, and PRoot would wait for it forever.
  *
- * Such a child hasn't executed anything yet, and the syscall that
- * created it never returned: this is the same as if its creator had been
- * killed right before this syscall.
+ * Such a child hasn't made any syscall PRoot is interested in yet, and
+ * the one that created it never returned: this is the same as if its
+ * creator had been killed right before this syscall.
  */
 void kill_lost_children(void)
 {
@@ -1264,51 +1345,20 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 
 	inherit_extensions(child, parent, clone_flags);
 
-	/* Restart the child tracee if it was already alive but
-	 * stopped until that moment.  It isn't stopped anymore if it
-	 * was killed in the meantime: it was restarted towards its
-	 * death from its PTRACE_EVENT_EXIT stop already.  */
-	if (child->sigstop == SIGSTOP_PENDING && !child->running) {
-		/* If its ptracer attached it, the SIGSTOP of this request
-		 * is what this ptracer waits for.  It is still pending,
-		 * so there's nothing to report before.  */
-		const bool is_traced = child->as_ptracee.ptracer != NULL
-					&& !child->as_ptracee.is_attaching;
-		bool keep_stopped = false;
-
-		child->sigstop = SIGSTOP_ALLOWED;
-
-		/* This SIGSTOP was its first stop.  */
-		restore_child_regs_after_seccomp(child);
-
-		/* How to restart it was decided at that time, before
-		 * PRoot knew that this tracee is subject to its seccomp
-		 * filter (see handle_tracee_event()).  */
-		if (child->seccomp == ENABLED && !is_traced)
-			child->restart_how = PTRACE_CONT;
-
-		/* Notify its ptracer if it is ready to be traced.  */
-		if (is_traced) {
-			/* Sanity check.  */
-			assert(!child->as_ptracee.tracing_started);
-
-#ifndef __W_STOPCODE
-	#define __W_STOPCODE(sig) ((sig) << 8 | 0x7f)
-#endif
-			keep_stopped = handle_ptracee_event(child, __W_STOPCODE(SIGSTOP));
-
-			/* Note that this event was already handled by
-			 * PRoot since child->as_ptracee.ptracer was
-			 * NULL up to now.  */
-			child->as_ptracee.event4.proot.pending = false;
-			child->as_ptracee.event4.proot.value   = 0;
-		}
-
-		if (!keep_stopped)
-			(void) restart_tracee(child, 0);
-	}
-
 	VERBOSE(child, 1, "vpid %" PRIu64 ": pid %d", child->vpid, child->pid);
+
+	/* If the child was stopped until that moment, handle its first
+	 * event now, as if it had just come.  This child isn't stopped
+	 * anymore if it was killed in the meantime: it was restarted
+	 * towards its death from its PTRACE_EVENT_EXIT stop already.  */
+	if (child->sigstop == SIGSTOP_PENDING) {
+		if (!child->running) {
+			child->sigstop = SIGSTOP_IGNORED;
+			dispatch_event(child, child->held_event);
+		}
+	}
+	else if (child->seccomp != ENABLED && child->last_restart_how == 0)
+		await_first_stop(child);
 
 	return 0;
 }
