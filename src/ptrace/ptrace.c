@@ -28,6 +28,8 @@
 #include <sys/uio.h>    /* struct iovec, */
 #include <sys/param.h>  /* MIN(), MAX(), */
 #include <sys/wait.h>   /* __WALL, */
+#include <sys/syscall.h> /* SYS_tkill, */
+#include <unistd.h>     /* syscall(2), */
 #include <string.h>     /* memcpy(3), */
 
 #include "ptrace/ptrace.h"
@@ -197,9 +199,14 @@ int translate_ptrace_exit(Tracee *tracee)
 		 *
 		 * -- man 2 ptrace.
 		 *
+		 * Only this thread has to stop: with kill(2), any
+		 * thread of its process could receive this signal, and
+		 * the ones sent for several threads could be merged.
+		 *
 		 * The seccomp acceleration can't be disabled right now,
 		 * see handle_ptracee_event().  */
-		kill(pid, SIGSTOP);
+		PTRACEE.is_attaching = true;
+		(void) syscall(SYS_tkill, ptracee->pid, SIGSTOP);
 
 		return 0;
 	}
@@ -222,8 +229,11 @@ int translate_ptrace_exit(Tracee *tracee)
 		return -ESRCH;
 	}
 
-	/* Sanity checks.  */
+	/* Sanity checks.  A new process that was just attached may look
+	 * stopped, but not for its ptracer: PRoot hasn't seen its first
+	 * stop yet, or doesn't know its parent (see hold_child()).  */
 	if (   PTRACEE.is_zombie
+	    || !PTRACEE.tracing_started
 	    || PTRACEE.ptracer != ptracer
 	    || pid == (word_t) -1)
 		return -ESRCH;

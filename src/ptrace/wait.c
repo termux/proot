@@ -675,8 +675,21 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 			break;
 
 		case SIGSTOP:
+			if (PTRACEE.is_attaching) {
+				/* PRoot ignores this one, either the first
+				 * one of a new process or its own (see
+				 * interrupt_wait()).  It may have been
+				 * merged with the one of the ATTACH request,
+				 * so send the latter again: if it is still
+				 * pending, this has no effect.  */
+				if (ptracee->sigstop == SIGSTOP_IGNORED) {
+					(void) syscall(SYS_tkill, ptracee->pid, SIGSTOP);
+					return false;
+				}
+				PTRACEE.is_attaching = false;
+			}
 			/* Its ptracer must not see this one.  */
-			if (is_interrupted_by_proot(ptracee))
+			else if (is_interrupted_by_proot(ptracee))
 				return false;
 			/* Fall through.  */
 		default:

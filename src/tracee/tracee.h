@@ -219,6 +219,11 @@ typedef struct tracee {
 		} event4;
 
 		bool tracing_started;
+
+		/* The SIGSTOP of the PTRACE_ATTACH request is still to
+		 * come, see handle_ptracee_event().  */
+		bool is_attaching;
+
 		bool ignore_loader_syscalls;
 		bool ignore_syscalls;
 		word_t options;

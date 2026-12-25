@@ -145,8 +145,11 @@ static int remove_tracee(Tracee *tracee)
 			 * handled their event already, it has decided how
 			 * to restart them.  This matters for the ones that
 			 * were killed too: SIGKILL has no effect on a
-			 * process that is stopped because it is exiting.  */
+			 * process that is stopped because it is exiting.
+			 * A new process is stopped until PRoot knows its
+			 * parent though, see hold_child().  */
 			if (!relative->running
+			    && relative->sigstop != SIGSTOP_PENDING
 			    && (relative->as_ptracee.event4.proot.pending
 				|| relative->restart_how != 0)) {
 				event = relative->as_ptracee.event4.proot.value;
@@ -1049,8 +1052,7 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	    && child->fs->bindings.host == NULL
 	    && child->qemu == NULL
 	    && child->glue == NULL
-	    && child->parent == NULL
-	    && child->as_ptracee.ptracer == NULL);
+	    && child->parent == NULL);
 
 	child->verbose = parent->verbose;
 	child->seccomp = parent->seccomp;
@@ -1134,12 +1136,14 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	child->clone = ((clone_flags & CLONE_THREAD) != 0);
 
 	/* Depending on how the new process is created, it may be
-	 * automatically traced by the parent's tracer.  */
+	 * automatically traced by the parent's tracer, unless a tracer
+	 * found its PID and attached it before PRoot knew its parent.  */
 	ptrace_options = ( clone_flags == 0			? PTRACE_O_TRACEFORK
 			: (clone_flags & 0xFF) == SIGCHLD	? PTRACE_O_TRACEFORK
 			: (clone_flags & CLONE_VFORK) != 0	? PTRACE_O_TRACEVFORK
 			: 					  PTRACE_O_TRACECLONE);
 	if (parent->as_ptracee.ptracer != NULL
+	    && child->as_ptracee.ptracer == NULL
 	    && (   (ptrace_options & parent->as_ptracee.options) != 0
 		|| (clone_flags & CLONE_PTRACE) != 0)) {
 		attach_to_ptracer(child, parent->as_ptracee.ptracer);
@@ -1265,6 +1269,11 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	 * was killed in the meantime: it was restarted towards its
 	 * death from its PTRACE_EVENT_EXIT stop already.  */
 	if (child->sigstop == SIGSTOP_PENDING && !child->running) {
+		/* If its ptracer attached it, the SIGSTOP of this request
+		 * is what this ptracer waits for.  It is still pending,
+		 * so there's nothing to report before.  */
+		const bool is_traced = child->as_ptracee.ptracer != NULL
+					&& !child->as_ptracee.is_attaching;
 		bool keep_stopped = false;
 
 		child->sigstop = SIGSTOP_ALLOWED;
@@ -1275,11 +1284,11 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 		/* How to restart it was decided at that time, before
 		 * PRoot knew that this tracee is subject to its seccomp
 		 * filter (see handle_tracee_event()).  */
-		if (child->seccomp == ENABLED && child->as_ptracee.ptracer == NULL)
+		if (child->seccomp == ENABLED && !is_traced)
 			child->restart_how = PTRACE_CONT;
 
 		/* Notify its ptracer if it is ready to be traced.  */
-		if (child->as_ptracee.ptracer != NULL) {
+		if (is_traced) {
 			/* Sanity check.  */
 			assert(!child->as_ptracee.tracing_started);
 

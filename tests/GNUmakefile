@@ -305,7 +305,7 @@ test-2d84c6b1: test-2d84c6b1.c
 	$(Q)$(CC) $< -o $@ $(silently) || true
 
 test-3c7e5d10: test-3c7e5d10.c
-	$(Q)$(CC) $< -o $@ $(silently) || true
+	$(Q)$(CC) $< -pthread -o $@ $(silently) || true
 
 test-6f0e3b9a: test-6f0e3b9a.c
 	$(Q)$(CC) $< -o $@ $(silently) || true
