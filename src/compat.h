@@ -171,6 +171,9 @@
 #            error "unknown PTRACE_EVENT_SECCOMP value"
 #        endif
 #    endif
+#    ifndef PTRACE_EVENT_STOP
+#        define PTRACE_EVENT_STOP	128
+#    endif
 #    ifndef PTRACE_SET_SYSCALL
 #        define PTRACE_SET_SYSCALL	23
 #    endif

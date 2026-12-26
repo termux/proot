@@ -63,7 +63,7 @@ static const char *stringify_event(int event)
 	else if (WIFCONTINUED(event))
 		return "continued";
 	else if (WIFSTOPPED(event)) {
-		switch ((event & 0xfff00) >> 8) {
+		switch ((event & 0xffff00) >> 8) {
 		case SIGTRAP:
 			return "stopped: SIGTRAP";
 		case SIGTRAP | 0x80:
@@ -91,6 +91,24 @@ static const char *stringify_event(int event)
 		}
 	}
 	return "unknown";
+}
+
+/**
+ * Tell whether @event is a PTRACE_EVENT_STOP, see are_tracees_seized().
+ */
+static bool is_event_stop(int event)
+{
+	return (WIFSTOPPED(event) && event >> 16 == PTRACE_EVENT_STOP);
+}
+
+/**
+ * Tell whether @event is a PTRACE_EVENT_STOP that isn't due to a signal
+ * that has stopped the process: either it has just started or it got
+ * SIGCONT.
+ */
+bool is_start_or_resume(int event)
+{
+	return (is_event_stop(event) && WSTOPSIG(event) == SIGTRAP);
 }
 
 /**
@@ -629,9 +647,24 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 	 * ptracer restarts it.  */
 	keep_stopped = true;
 
+	/* PRoot has seized this new ptracee, but its ptracer expects it to
+	 * start with a SIGSTOP, given the requests PRoot supports.  If it
+	 * was attached, the SIGSTOP of this request is still to come.  */
+	if (   is_start_or_resume(event)
+	    && ptracee->last_restart_how == 0
+	    && !PTRACEE.is_attaching)
+		event = SIGSTOP << 8 | 0x7f;
+
+	/* Its ptracer knows this signal, it has replaced this SIGSTOP with
+	 * it: just deliver it.  */
+	if (PTRACEE.first_signal != 0 && event == (PTRACEE.first_signal << 8 | 0x7f)) {
+		PTRACEE.first_signal = 0;
+		return false;
+	}
+
 	/* Not all events are expected for this ptracee.  */
 	if (WIFSTOPPED(event)) {
-		switch ((event & 0xfff00) >> 8) {
+		switch ((event & 0xffff00) >> 8) {
 		case SIGTRAP | 0x80:
 			if (PTRACEE.ignore_syscalls || PTRACEE.ignore_loader_syscalls)
 				return false;
@@ -667,6 +700,13 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 			 * ptrace emulation.  */
 			return false;
 
+		case SIGTRAP | PTRACE_EVENT_STOP << 8:
+			/* The process of this ptracee got SIGCONT: its
+			 * ptracer is told only about the signal itself, if
+			 * this ptracee is the one that receives it.  Or it
+			 * has just started and it was attached, see above.  */
+			return false;
+
 		case SIGSYS:
 			handled_by_proot_first = true;
 			handled_by_proot_first_may_suppress = true;
@@ -694,6 +734,11 @@ bool handle_ptracee_event(Tracee *ptracee, int event)
 				return false;
 			/* Fall through.  */
 		default:
+			/* The process of this ptracee is stopped: its
+			 * ptracer is told only which signal did it.  */
+			if (is_event_stop(event))
+				event &= 0xffff;
+
 			PTRACEE.tracing_started = true;
 
 			/* Disable the seccomp acceleration, as for the

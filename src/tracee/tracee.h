@@ -224,6 +224,10 @@ typedef struct tracee {
 		 * come, see handle_ptracee_event().  */
 		bool is_attaching;
 
+		/* The signal its ptracer has replaced the initial SIGSTOP
+		 * with, until it is delivered, see translate_ptrace_exit().  */
+		int first_signal;
+
 		bool ignore_loader_syscalls;
 		bool ignore_syscalls;
 		word_t options;
@@ -280,6 +284,11 @@ typedef struct tracee {
 		SIGSTOP_ALLOWED,      /* Allow SIGSTOP (once the parent is known).   */
 		SIGSTOP_PENDING,      /* Stopped until the parent is known.          */
 	} sigstop;
+
+	/* True when a signal (SIGSTOP, SIGTSTP, ...) has stopped the
+	 * process of this tracee and SIGCONT hasn't resumed it since.  The
+	 * kernel tells this only if are_tracees_seized().  */
+	bool is_group_stopped;
 
 	/* The first event of a tracee whose parent is unknown.  It is
 	 * handled once this parent is known, see hold_child().  */

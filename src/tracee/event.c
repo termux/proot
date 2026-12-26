@@ -59,6 +59,7 @@
 #define SYS_SECCOMP 1
 #endif
 
+static bool tracees_seized = false;
 static bool seccomp_after_ptrace_enter = false;
 static bool seccomp_ptrace_event_supported = false;
 
@@ -95,12 +96,75 @@ static bool kernel_supports_ptrace_event_seccomp(void)
 }
 
 /**
+ * Trace the process @pid, which was just forked and waits for the answer
+ * on the other end of the pipe @fd, see is_seized_by_parent().
+ *
+ * A process that a signal has stopped (SIGSTOP, SIGTSTP, ...) remains so
+ * under ptrace only if its tracer has used PTRACE_SEIZE, otherwise the
+ * tracer has no other choice than to restart it: it would never know
+ * that this process got SIGCONT.  This requires Linux >= 3.4, and isn't
+ * supported by PRoot's own emulation of ptrace(2).
+ *
+ * All the descendants of @pid are traced the same way.
+ */
+static void seize_first_tracee(pid_t pid, int fd)
+{
+	ssize_t status;
+
+	tracees_seized = (ptrace(PTRACE_SEIZE, pid, NULL, NULL) == 0);
+
+	do
+		status = write(fd, &tracees_seized, sizeof(tracees_seized));
+	while (status < 0 && errno == EINTR);
+}
+
+/**
+ * Tell whether the current process, forked by PRoot, is traced already,
+ * once PRoot has written the answer to the pipe @fd.
+ */
+static bool is_seized_by_parent(int fd)
+{
+	bool is_seized;
+	ssize_t status;
+
+	do
+		status = read(fd, &is_seized, sizeof(is_seized));
+	while (status < 0 && errno == EINTR);
+
+	/* PRoot is dead, nobody would trace this process.  */
+	if (status == 0)
+		_exit(EXIT_FAILURE);
+
+	return (status == sizeof(is_seized) && is_seized);
+}
+
+/**
+ * Tell whether PRoot traces its tracees with PTRACE_SEIZE, see
+ * seize_first_tracee().  If so, the kernel reports them with
+ * PTRACE_EVENT_STOP events
+ *
+ * - when they start, instead of a SIGSTOP;
+ *
+ * - when a signal has stopped their process: this event carries the
+ *   signal in question;
+ *
+ * - when their process got SIGCONT, whether it was stopped or not.
+ */
+bool are_tracees_seized()
+{
+	return tracees_seized;
+}
+
+/**
  * Start @tracee->exe with the given @argv[].  This function
  * returns -errno if an error occurred, otherwise 0.
  */
 int launch_process(Tracee *tracee, char *const argv[])
 {
 	char *const default_argv[] = { "-sh", NULL };
+	bool is_seized = false;
+	bool can_seize;
+	int answer[2];
 	long status;
 	pid_t pid;
 
@@ -114,6 +178,8 @@ int launch_process(Tracee *tracee, char *const argv[])
 
 	/* The child installs the seccomp filter, see below.  */
 	remember_filtered_sysnums(tracee);
+
+	can_seize = (pipe(answer) == 0);
 
 	pid = fork();
 	switch(pid) {
@@ -135,11 +201,18 @@ int launch_process(Tracee *tracee, char *const argv[])
 		signal(SIGPIPE, SIG_DFL);
 
 		/* Declare myself as ptraceable before executing the
-		 * requested program. */
-		status = ptrace(PTRACE_TRACEME, 0, NULL, NULL);
-		if (status < 0) {
-			note(tracee, ERROR, SYSTEM, "ptrace(TRACEME)");
-			return -errno;
+		 * requested program, unless PRoot traces me already.  */
+		if (can_seize) {
+			close(answer[1]);
+			is_seized = is_seized_by_parent(answer[0]);
+			close(answer[0]);
+		}
+		if (!is_seized) {
+			status = ptrace(PTRACE_TRACEME, 0, NULL, NULL);
+			if (status < 0) {
+				note(tracee, ERROR, SYSTEM, "ptrace(TRACEME)");
+				return -errno;
+			}
 		}
 
 		/* Synchronize with the tracer's event loop.  Without
@@ -162,6 +235,14 @@ int launch_process(Tracee *tracee, char *const argv[])
 		return -errno;
 
 	default: /* parent */
+		/* Both ends are open until the answer is written: the
+		 * death of the child mustn't raise SIGPIPE.  */
+		if (can_seize) {
+			seize_first_tracee(pid, answer[1]);
+			close(answer[0]);
+			close(answer[1]);
+		}
+
 		/* We know the pid of the first tracee now.  */
 		tracee->pid = pid;
 		return 0;
@@ -340,13 +421,14 @@ static void check_architecture(Tracee *tracee)
 /**
  * Tell whether @tracee has to remain stopped by the given event
  * (@tracee_status) until PRoot knows its parent, see hold_child().  The
- * first event of a new tracee is usually a SIGSTOP, but SIGCONT cancels
- * it: when the process or the group a new tracee belongs to gets this
- * signal, its first event can be any other one.
+ * first event of a new tracee is a PTRACE_EVENT_STOP if PRoot has seized
+ * it (see are_tracees_seized()).  Otherwise it is usually a SIGSTOP, but
+ * SIGCONT cancels it: when the process or the group a new tracee belongs
+ * to gets this signal, its first event can be any other one.
  */
 static bool has_to_be_held(const Tracee *tracee, int tracee_status)
 {
-	int event = (tracee_status & 0xfff00) >> 8;
+	int event = (tracee_status & 0xffff00) >> 8;
 
 	/* It can't be helped anymore if it is exiting, and its syscalls
 	 * are reported only once PRoot has restarted it.  */
@@ -522,7 +604,7 @@ int event_loop()
 		 * its process is reported with the PID of the leader
 		 * (see get_execve_tracee()).  */
 		if (WIFSTOPPED(tracee_status)
-		    && (tracee_status & 0xfff00) >> 8 == (SIGTRAP | PTRACE_EVENT_EXEC << 8))
+		    && (tracee_status & 0xffff00) >> 8 == (SIGTRAP | PTRACE_EVENT_EXEC << 8))
 			tracee = get_execve_tracee(tracee);
 
 		tracee->running = false;
@@ -649,7 +731,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 	else if (WIFSTOPPED(tracee_status)) {
 		/* Don't use WSTOPSIG() to extract the signal
 		 * since it clears the PTRACE_EVENT_* bits. */
-		signal = (tracee_status & 0xfff00) >> 8;
+		signal = (tracee_status & 0xffff00) >> 8;
 
 		switch (signal) {
 			static bool deliver_sigtrap = false;
@@ -954,8 +1036,40 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			}
 			break;
 
+		case SIGTRAP | PTRACE_EVENT_STOP << 8:
+		case SIGSTOP | PTRACE_EVENT_STOP << 8:
+		case SIGTSTP | PTRACE_EVENT_STOP << 8:
+		case SIGTTIN | PTRACE_EVENT_STOP << 8:
+		case SIGTTOU | PTRACE_EVENT_STOP << 8:
+			/* This tracee has just started, or its process was
+			 * stopped or resumed, see are_tracees_seized().  */
+			tracee->is_group_stopped = (signal != (SIGTRAP | PTRACE_EVENT_STOP << 8));
+			signal = 0;
+
+			/* There's no initial SIGSTOP to wait for, and
+			 * SIGCONT has cancelled the one PRoot might have
+			 * sent.  */
+			tracee->sigstop = SIGSTOP_ALLOWED;
+
+			/* It remains stopped until it gets SIGCONT, unless
+			 * it has a ptracer, which decides when to restart
+			 * it: that's what it is told with TRACEME and
+			 * ATTACH, the requests PRoot supports.  */
+			if (tracee->is_group_stopped && tracee->as_ptracee.ptracer == NULL)
+				tracee->restart_how = PTRACE_LISTEN;
+
+			/* Its ptracer doesn't know about the other cases,
+			 * see handle_ptracee_event(), so this must not end
+			 * the step it has asked for.  */
+			else if (!tracee->is_group_stopped
+				 && (   tracee->last_restart_how == PTRACE_SINGLESTEP
+				     || tracee->last_restart_how == PTRACE_SINGLEBLOCK))
+				tracee->restart_how = tracee->last_restart_how;
+			break;
+
 		case SIGSTOP:
-			/* For each tracee, the first SIGSTOP
+			/* For the very first tracee, and for each one
+			 * that PRoot hasn't seized, the first SIGSTOP
 			 * is only used to notify the tracer.  The ones
 			 * sent by PRoot are never meant for the tracee.  */
 			if (tracee->sigstop == SIGSTOP_IGNORED || is_stopped_by_proot(tracee)) {
@@ -1079,9 +1193,33 @@ bool restart_tracee(Tracee *tracee, int signal)
 	if (signal == -1)
 		return false;
 
+	assert(tracee->restart_how != 0);
+
+	/* Keep the tracee stopped, but be told when its process gets
+	 * SIGCONT.  The events that end this state, PTRACE_EVENT_STOP or
+	 * PTRACE_EVENT_EXIT, don't depend on the way it was restarted, so
+	 * the last one that matters is still the previous one.  */
+	if (tracee->restart_how == PTRACE_LISTEN) {
+		tracee->restart_how = 0;
+		status = ptrace(PTRACE_LISTEN, tracee->pid, NULL, NULL);
+		if (status < 0)
+			return false; /* It was likely killed.  */
+
+		tracee->running = true;
+		tracee->regs_fetched_at_stop = false;
+
+		return true;
+	}
+
+	/* A ptracer may restart a tracee although its process is stopped,
+	 * but the latter has to stop again once it has no ptracer anymore.
+	 * This request makes the kernel report the PTRACE_EVENT_STOP again
+	 * before this tracee goes back to user-space.  */
+	if (tracee->is_group_stopped && tracee->as_ptracee.ptracer == NULL)
+		(void) ptrace(PTRACE_INTERRUPT, tracee->pid, NULL, NULL);
+
 	/* Restart the tracee and stop it at the next instruction, or
 	 * at the next entry or exit of a system call. */
-	assert(tracee->restart_how != 0);
 	status = ptrace(tracee->restart_how, tracee->pid, NULL, signal);
 	if (status < 0)
 		return false; /* The process likely died in a syscall.  */

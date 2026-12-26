@@ -127,6 +127,16 @@ void detach_from_ptracer(Tracee *ptracee)
 }
 
 /**
+ * Tell whether the ptracee that has the given @siginfo is stopped by a
+ * PTRACE_EVENT_STOP, see are_tracees_seized().  Old kernels (seen on
+ * Linux 3.18) extend the sign of the lower half of si_code.
+ */
+static bool is_in_event_stop(const siginfo_t *siginfo)
+{
+	return ((siginfo->si_code >> 8 & 0xff) == PTRACE_EVENT_STOP);
+}
+
+/**
  * Emulate the ptrace syscall made by @tracee.  This function returns
  * -errno if an error occured (unsupported request), otherwise 0.
  */
@@ -207,6 +217,13 @@ int translate_ptrace_exit(Tracee *tracee)
 		 * see handle_ptracee_event().  */
 		PTRACEE.is_attaching = true;
 		(void) syscall(SYS_tkill, ptracee->pid, SIGSTOP);
+
+		/* A signal can't interrupt a process that is stopped
+		 * already, but the ptracer must be told that it is.  It
+		 * will get the SIGSTOP above once it has restarted this
+		 * process, as with the real ptrace.  */
+		if (ptracee->is_group_stopped)
+			(void) ptrace(PTRACE_INTERRUPT, ptracee->pid, NULL, NULL);
 
 		return 0;
 	}
@@ -348,6 +365,19 @@ int translate_ptrace_exit(Tracee *tracee)
 		if (status < 0)
 			return -errno;
 
+		if (is_in_event_stop(&siginfo)) {
+			/* There's no siginfo when the process is stopped,
+			 * that's how a ptracer recognizes this case.  */
+			if (siginfo.si_signo != SIGTRAP)
+				return -EINVAL;
+
+			/* The SIGSTOP a new ptracee starts with, see
+			 * handle_ptracee_event().  */
+			bzero(&siginfo, sizeof(siginfo));
+			siginfo.si_signo = SIGSTOP;
+			siginfo.si_code  = SI_USER;
+		}
+
 		status = write_data(ptracer, data, &siginfo, sizeof(siginfo));
 		if (status < 0)
 			return status;
@@ -357,6 +387,13 @@ int translate_ptrace_exit(Tracee *tracee)
 
 	case PTRACE_SETSIGINFO: {
 		siginfo_t siginfo;
+
+		status = ptrace(PTRACE_GETSIGINFO, pid, NULL, &siginfo);
+		if (status < 0)
+			return -errno;
+
+		if (is_in_event_stop(&siginfo))
+			return -EINVAL;
 
 		status = read_data(ptracer, &siginfo, data, sizeof(siginfo));
 		if (status < 0)
@@ -672,6 +709,14 @@ int translate_ptrace_exit(Tracee *tracee)
 	 * restarting signal from PRoot.  */
 	if (forced_signal != -1)
 		signal = forced_signal;
+
+	/* The kernel ignores this signal if the ptracee has just started,
+	 * whereas its ptracer sees a SIGSTOP it can replace with another
+	 * signal, see handle_ptracee_event().  */
+	if (signal > 0 && signal != SIGSTOP && is_start_or_resume(PTRACEE.event4.proot.value)) {
+		PTRACEE.first_signal = signal;
+		(void) syscall(SYS_tkill, ptracee->pid, signal);
+	}
 
 	(void) restart_tracee(ptracee, signal);
 

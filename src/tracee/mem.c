@@ -144,22 +144,30 @@ static int ptrace_pokedata_or_via_stub(Tracee *tracee, word_t addr, word_t word)
 		push_specific_regs(tracee, true);
 		print_current_regs(tracee, 5, "pokedata workaround" );
 
-		// Continue tracee, retry if SIGSYS or SIGSTOP occurs
+		// Continue tracee, retry if SIGSYS, SIGSTOP or PTRACE_EVENT_STOP occurs
 		int wstatus = 0;
 		bool redeliver_sigstop = false;
+		bool is_event_stop;
 		do
 		{
 			ptrace(PTRACE_CONT, tracee->pid, 0, 0);
 			// The timer of the event loop may expire meanwhile
 			while (waitpid(tracee->pid, &wstatus, 0) < 0 && errno == EINTR)
 				;
+			is_event_stop = (WIFSTOPPED(wstatus) && wstatus >> 16 == PTRACE_EVENT_STOP);
 			// For SIGSTOP, we kill tracee after handling POKEDATA
-			if (WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGSTOP)
+			if (!is_event_stop && WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGSTOP)
 			{
 				redeliver_sigstop = true;
 			}
+			// Its process was stopped or resumed (see are_tracees_seized()),
+			// in the former case it stops again once it is restarted
+			else if (is_event_stop)
+			{
+				tracee->is_group_stopped = (WSTOPSIG(wstatus) != SIGTRAP);
+			}
 			// SIGSYS is silently skipped (In case of seccomp disallowing void syscall)
-		} while (WIFSTOPPED(wstatus) && (WSTOPSIG(wstatus) == SIGSYS || WSTOPSIG(wstatus) == SIGSTOP));
+		} while (is_event_stop || (WIFSTOPPED(wstatus) && (WSTOPSIG(wstatus) == SIGSYS || WSTOPSIG(wstatus) == SIGSTOP)));
 
 		// Redeliver SIGSTOP if occured
 		if (redeliver_sigstop)

@@ -178,6 +178,11 @@ static int remove_tracee(Tracee *tracee)
 
 				(void) restart_tracee(relative, event);
 			}
+			/* Their tracer had restarted this one although a
+			 * signal has stopped its process: stop it again,
+			 * see restart_tracee().  */
+			else if (relative->running && relative->is_group_stopped)
+				(void) ptrace(PTRACE_INTERRUPT, relative->pid, NULL, NULL);
 
 			bzero(&relative->as_ptracee, sizeof(relative->as_ptracee));
 		}
@@ -693,7 +698,7 @@ static bool is_pending_child_of(const Tracee *parent, Tracee *child)
 
 	/* It has a stack of its own already if it wasn't stopped before
 	 * it ran, see hold_child().  */
-	if (child->held_event != __W_STOPCODE(SIGSTOP))
+	if (!are_tracees_seized() && child->held_event != __W_STOPCODE(SIGSTOP))
 		return true;
 
 	/* That still can't tell apart the threads of a process forking
@@ -773,7 +778,8 @@ void start_forking(Tracee *tracee)
  * @event is handled at that time only, see attach_child(): PRoot can't
  * do anything right as long as it doesn't know what @child inherits.
  *
- * Most often this event is the SIGSTOP the kernel sends to any new
+ * This event is a PTRACE_EVENT_STOP if PRoot has seized its tracees.
+ * Otherwise it is most often the SIGSTOP the kernel sends to any new
  * tracee, but SIGCONT cancels it.  The first event is then either this
  * very SIGCONT or, if @child blocks it or if another thread handles it,
  * the one of its first syscall that is filtered by PRoot.
@@ -808,6 +814,7 @@ static bool stop_child(const Tracee *child)
  * nothing yet, stops.  Without the seccomp acceleration, the syscalls of
  * a new tracee are traced only once PRoot has restarted it, and SIGCONT
  * may have cancelled the SIGSTOP sent by the kernel, see hold_child().
+ * Nothing can cancel the first stop of the tracees PRoot has seized.
  */
 static void await_first_stop(Tracee *child)
 {
@@ -1401,7 +1408,9 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 			dispatch_event(child, child->held_event);
 		}
 	}
-	else if (child->seccomp != ENABLED && child->last_restart_how == 0)
+	else if (   child->seccomp != ENABLED
+		 && child->last_restart_how == 0
+		 && !are_tracees_seized())
 		await_first_stop(child);
 
 	return 0;
