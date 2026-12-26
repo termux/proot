@@ -122,7 +122,7 @@ static int remove_tracee(Tracee *tracee)
 
 	/* It may leave a child that PRoot will never hear of from
 	 * anybody else.  */
-	if (tracee->is_forking || tracee->pending_child)
+	if (tracee->is_forking || tracee->pending_child || tracee->has_marked_fork)
 		nb_lost_forks++;
 
 	if (tracee->is_first_stop_awaited)
@@ -870,6 +870,9 @@ static bool may_have_creator(const Tracee *child)
 	Tracee *parent;
 
 	LIST_FOREACH(parent, &tracees, link) {
+		if (parent->has_marked_fork)
+			return true;
+
 		if ((parent->is_forking || parent->pending_child)
 		    && parent->fork_serial <= child->fork_serial)
 			return true;

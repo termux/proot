@@ -273,10 +273,14 @@ static void enter_marked_fork(Tracee *tracee)
 		poke_reg(tracee, SYSARG_1, (uint32_t) peek_reg(tracee, CURRENT, SYSARG_1));
 		save_current_regs(tracee, ORIGINAL);
 		save_current_regs(tracee, MODIFIED);
-		start_forking(tracee);
+
+		/* Not start_forking(): its child may be waiting already,
+		 * so this syscall must not look newer than this child.  */
+		tracee->is_forking = true;
 	}
 
 	tracee->is_rerunning_syscall = false;
+	tracee->has_marked_fork = false;
 	tracee->sysexit_pending = true;
 	tracee->status = 1;
 }
@@ -298,6 +302,12 @@ void check_rerun_syscall(Tracee *tracee, int event)
 		enter_marked_fork(tracee);
 		return;
 
+	case SIGTRAP | PTRACE_EVENT_EXIT << 8:
+		/* If it was killed in the middle of this syscall, it may
+		 * have created a child that the kernel didn't report: it
+		 * still counts as forking, see kill_lost_children().  */
+		return;
+
 	default:
 		break;
 	}
@@ -306,12 +316,6 @@ void check_rerun_syscall(Tracee *tracee, int event)
 		return;
 
 	if (has_mark(tracee)) {
-		/* It was killed in the middle of this syscall, and it may
-		 * have created a child: see kill_lost_children().  */
-		if (peek_reg(tracee, CURRENT, INSTR_POINTER)
-		    == peek_reg(tracee, ORIGINAL, INSTR_POINTER))
-			return;
-
 		/* A signal came before this syscall was over, or even
 		 * before it started.  clone(2) starts again once this
 		 * signal is handled.  It keeps the mark, otherwise it
@@ -319,8 +323,10 @@ void check_rerun_syscall(Tracee *tracee, int event)
 		 * recognizes it by this mark if it succeeds after the
 		 * syscalls of a handler, see enter_marked_fork().  */
 		if (   get_sysnum(tracee, ORIGINAL) == PR_clone
-		    && tracee->as_ptracee.ptracer == NULL)
+		    && tracee->as_ptracee.ptracer == NULL) {
+			tracee->has_marked_fork = true;
 			return;
+		}
 
 		/* The other syscalls start again too, unless the handler
 		 * prevents it.  PRoot has to know about wait4(2) if it

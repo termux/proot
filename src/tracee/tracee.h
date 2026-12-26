@@ -458,6 +458,13 @@ typedef struct tracee {
 	 * tells what became of it (see rerun_interrupted_syscall()).  */
 	bool is_rerunning_syscall;
 
+	/* True if a signal came before such a syscall was over, and this
+	 * syscall was a clone(2): this tracee runs it again as soon as the
+	 * handler of this signal returns, and PRoot isn't told about it
+	 * until the child exists.  So this tracee may be creating a child
+	 * at any time.  */
+	bool has_marked_fork;
+
 	/* Serial number of the latest fork-like syscall of this tracee.
 	 * For a child that is stopped until its parent is known, this is
 	 * the one of the latest such syscall when it was stopped: its
