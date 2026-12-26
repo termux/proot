@@ -50,6 +50,7 @@
 #include <sys/time.h>    /* struct timeval, for SO_RCVTIMEO */
 #include "syscall/netlink_fds.h"
 #include "syscall/pipe_shadow.h"
+#include "syscall/rerun.h"
 
 /* ABI-stable rtnetlink constants we synthesise for the loopback reply.
  * Defined locally so we needn't pull in <linux/if.h> / <linux/if_arp.h>,
@@ -106,23 +107,12 @@
  * the @tracee is entering, i.e. restart it with PTRACE_SYSCALL rather
  * than the seccomp PTRACE_CONT fast path.
  *
- * A plain syscall restarted with PTRACE_CONT after its
- * PTRACE_EVENT_SECCOMP stop simply runs to completion, so PRoot
- * normally takes that shortcut for syscalls it doesn't need the exit
- * of.  But on some kernels (seen on aarch64 4.14 openela) a *forking*
- * syscall restarted that way never runs: the kernel keeps re-reporting
- * its seccomp entry stop instead of executing it and delivering
- * PTRACE_EVENT_FORK/CLONE, so the tracee spins forever entering
- * clone(2) and no child is ever created.  Restarting it with
- * PTRACE_SYSCALL (as the exit-intercepted syscalls that do work on
- * that kernel are) lets it proceed; asking for the exit stage keeps the
- * event loop synchronised (the parent's clone(2) still reports a
- * sysexit after PTRACE_EVENT_FORK).  Harmless on kernels where the
- * fast path already worked: it only adds one ptrace stop per fork.
- *
- * The exit stage also tells that no child is about to be reported
- * anymore, whether the syscall succeeded or not: PRoot has to know
- * which tracees are creating a child (see kill_lost_children()).
+ * The exit stage tells that no child is about to be reported anymore,
+ * whether the syscall succeeded or not: PRoot has to know which tracees
+ * are creating a child (see kill_lost_children()).  This is also where
+ * the PID of the new child is read when the kernel didn't report it (see
+ * resolve_pending_child()), and where PRoot finds out that the kernel
+ * keeps interrupting this syscall (see rerun_interrupted_syscall()).
  */
 static void force_fork_sysexit(Tracee *tracee)
 {
@@ -4134,6 +4124,11 @@ int translate_syscall_enter(Tracee *tracee)
 		shadow_pipe_spliced(tracee->pid, in_fd, out_fd);
 		shadow_pipe_spliced(tracee->pid, out_fd, in_fd);
 
+		/* It might never succeed otherwise, see
+		 * rerun_interrupted_syscall().  */
+		if (may_have_to_rerun(tracee))
+			request_sysexit(tracee);
+
 		status = 0;
 		break;
 	}
@@ -4146,6 +4141,9 @@ int translate_syscall_enter(Tracee *tracee)
 		/* Likewise, but the kernel refuses to read from a pipe
 		 * here: the caller then falls back to read(2).  */
 		shadow_pipe_spliced(tracee->pid, out_fd, in_fd);
+
+		if (may_have_to_rerun(tracee))
+			request_sysexit(tracee);
 
 		status = 0;
 		break;

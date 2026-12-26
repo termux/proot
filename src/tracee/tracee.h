@@ -453,6 +453,11 @@ typedef struct tracee {
 	 * child it is (see kill_lost_children()).  */
 	bool is_forking;
 
+	/* True once PRoot has made this tracee run again the syscall it was
+	 * leaving, without a stop at its enter stage, until a later stop
+	 * tells what became of it (see rerun_interrupted_syscall()).  */
+	bool is_rerunning_syscall;
+
 	/* Serial number of the latest fork-like syscall of this tracee.
 	 * For a child that is stopped until its parent is known, this is
 	 * the one of the latest such syscall when it was stopped: its

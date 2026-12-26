@@ -28,6 +28,7 @@
 #include "syscall/syscall.h"
 #include "syscall/chain.h"
 #include "syscall/early_exit.h"
+#include "syscall/rerun.h"
 #include "ptrace/wait.h"
 #include "extension/extension.h"
 #include "tracee/tracee.h"
@@ -287,6 +288,7 @@ static bool translate_syscall_stage(Tracee *tracee, bool may_finish_at_enter)
 		if (tracee->chain.syscalls == NULL || tracee->chain.sysnum_workaround_state == SYSNUM_WORKAROUND_PROCESS_REPLACED_CALL) {
 			tracee->chain.sysnum_workaround_state = SYSNUM_WORKAROUND_INACTIVE;
 			translate_syscall_exit(tracee);
+			rerun_interrupted_syscall(tracee);
 		}
 		else if (tracee->chain.sysnum_workaround_state == SYSNUM_WORKAROUND_PROCESS_FAULTY_CALL) {
 			tracee->chain.sysnum_workaround_state = SYSNUM_WORKAROUND_PROCESS_REPLACED_CALL;

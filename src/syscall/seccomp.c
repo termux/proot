@@ -44,6 +44,7 @@
 #include <linux/sockios.h> /* SIOCGIFINDEX, */
 
 #include "syscall/seccomp.h"
+#include "syscall/rerun.h"
 #include "tracee/tracee.h"
 #include "syscall/syscall.h"
 #include "syscall/sysnum.h"
@@ -305,6 +306,38 @@ static int add_trace_syscall(struct sock_fprog *program, word_t syscall, int fla
 	return add_statements(program, length, statements);
 }
 
+#if defined(UNSTOPPED_SYSCALL_MARK)
+#define LENGTH_ALLOW_MARKED 4
+
+/**
+ * Append to @program->filter the statements required to allow, without
+ * notification, the syscalls that have UNSTOPPED_SYSCALL_MARK in the
+ * upper half of their first argument.  This has to be the beginning of a
+ * section, see start_arch_section().  This function returns -errno if an
+ * error occurred, otherwise 0.
+ */
+static int add_allow_marked(struct sock_fprog *program)
+{
+	struct sock_filter statements[LENGTH_ALLOW_MARKED] = {
+		/* Load the upper half of the first argument into the
+		 * accumulator.  */
+		BPF_STMT(BPF_LD + BPF_W + BPF_ABS, HIGH_HALF_OFFSET(0)),
+
+		/* Compare it with the mark: skip the following statement
+		 * if not equal.  */
+		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, UNSTOPPED_SYSCALL_MARK, 0, 1),
+		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW),
+
+		/* The next statements expect the syscall there.  */
+		BPF_STMT(BPF_LD + BPF_W + BPF_ABS, offsetof(struct seccomp_data, nr))
+	};
+
+	DEBUG_FILTER("FILTER:     allow if marked\n");
+
+	return add_statements(program, LENGTH_ALLOW_MARKED, statements);
+}
+#endif
+
 /**
  * Append to @program->filter the statements that allow anything (if
  * unfiltered).  Note that @trace_length, the number of statements added
@@ -427,6 +460,7 @@ static void free_program_filter(struct sock_fprog *program)
  * all of its future children:
  *
  *     for each handled architectures
+ *         allow if PRoot has marked its arguments (see "syscall/rerun.c")
  *         for each filtered syscall
  *             trace, or allow if its arguments don't matter
  *         allow
@@ -464,10 +498,26 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
 			}
 		}
 
+#if defined(UNSTOPPED_SYSCALL_MARK)
+		const bool allow_marked = (seccomp_archs[i].value == AUDIT_ARCH_AARCH64
+					&& may_kernel_interrupt_syscalls());
+		if (allow_marked)
+			trace_length += LENGTH_ALLOW_MARKED;
+#endif
+
 		/* Filter: if handled architecture */
 		status = start_arch_section(&program, seccomp_archs[i].value, trace_length);
 		if (status < 0)
 			goto end;
+
+#if defined(UNSTOPPED_SYSCALL_MARK)
+		/* Filter: allow syscalls marked by PRoot */
+		if (allow_marked) {
+			status = add_allow_marked(&program);
+			if (status < 0)
+				goto end;
+		}
+#endif
 
 		for (j = 0; j < seccomp_archs[i].nb_abis; j++) {
 			for (k = 0; sysnums[k].value != PR_void; k++) {

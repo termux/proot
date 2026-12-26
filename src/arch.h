@@ -130,6 +130,12 @@ typedef unsigned char byte_t;
 		{ .value = AUDIT_ARCH_ARM,     .nb_abis = 1, .abis = { ABI_2 } }, 		\
 	}
 
+    /* Upper half of the first argument of the syscalls that PRoot's
+     * seccomp filter allows whatever they are, see "syscall/rerun.c".  Its
+     * lower byte is null because kernels which got clone3(2) may look at
+     * these bits of the flags of clone(2): its new flags are there.  */
+    #define UNSTOPPED_SYSCALL_MARK 0x50524f00
+
     #define HOST_ELF_MACHINE {183, 0};
     #define RED_ZONE_SIZE 0
     #define OFFSETOF_STAT_UID_32 24

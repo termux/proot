@@ -44,6 +44,7 @@
 #include "path/binding.h"
 #include "syscall/syscall.h"
 #include "syscall/seccomp.h"
+#include "syscall/rerun.h"
 #include "syscall/pipe_shadow.h"
 #include "ptrace/wait.h"
 #include "extension/extension.h"
@@ -703,8 +704,10 @@ void dispatch_event(Tracee *tracee, int tracee_status)
 	/* Fix up the registers of a new child at its first stop (see
 	 * attach_child()), before anything looks at them, its ptracer
 	 * included.  */
-	if (WIFSTOPPED(tracee_status))
+	if (WIFSTOPPED(tracee_status)) {
 		restore_child_regs_after_seccomp(tracee);
+		check_rerun_syscall(tracee, (tracee_status & 0xffff00) >> 8);
+	}
 
 	status = notify_extensions(tracee, NEW_STATUS, tracee_status, 0);
 	if (status != 0)
