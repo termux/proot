@@ -298,6 +298,67 @@ static void wakeup_event_loop(int signum UNUSED, siginfo_t *siginfo UNUSED, void
 {
 }
 
+/* How often wait_for_event() makes sure that no tracee is left waiting:
+ * after that many events at least, and that many ones for each tracee.
+ * The latter bounds the cost of a check, a syscall for each tracee, to
+ * a fraction of a syscall for each event.  */
+#define MIN_EVENTS_BETWEEN_CHECKS 64
+#define EVENTS_PER_CHECKED_TRACEE 4
+
+/**
+ * Wait for the next event of any tracee.  This function returns the
+ * same thing as waitpid(-1, @tracee_status, __WALL).
+ *
+ * When several tracees have an event to report, the kernel picks the
+ * newest of them, unless the very first one, the only child of PRoot, is
+ * in this case.  A few threads that make syscalls all the time are
+ * enough for one of them to be always ready, so an older tracee, their
+ * parent for instance, could be left waiting for seconds or even
+ * forever.  That's why each tracee is given a chance from time to time,
+ * whatever the others do.
+ */
+static pid_t wait_for_event(int *tracee_status)
+{
+	static size_t nb_events_left = MIN_EVENTS_BETWEEN_CHECKS;
+	static bool is_checking = false;
+	Tracee *tracee;
+
+	if (!is_checking && --nb_events_left == 0) {
+		size_t nb_tracees = 0;
+
+		for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+			tracee->has_to_be_checked = true;
+			nb_tracees++;
+		}
+
+		is_checking = (nb_tracees > 1);
+		nb_events_left = nb_tracees * EVENTS_PER_CHECKED_TRACEE;
+		if (nb_events_left < MIN_EVENTS_BETWEEN_CHECKS)
+			nb_events_left = MIN_EVENTS_BETWEEN_CHECKS;
+	}
+
+	if (is_checking) {
+		/* This starts again from the first tracee each time since
+		 * the one checked last might not exist anymore.  */
+		for (tracee = get_first_tracee(); tracee != NULL; tracee = LIST_NEXT(tracee, link)) {
+			pid_t pid;
+
+			if (!tracee->has_to_be_checked)
+				continue;
+			tracee->has_to_be_checked = false;
+
+			/* An error isn't fatal here: waitpid(2) below
+			 * reports it if there's really no tracee left.  */
+			pid = waitpid(tracee->pid, tracee_status, __WALL | WNOHANG);
+			if (pid > 0)
+				return pid;
+		}
+		is_checking = false;
+	}
+
+	return waitpid(-1, tracee_status, __WALL);
+}
+
 /**
  * Helper for print_talloc_hierarchy().
  */
@@ -577,7 +638,7 @@ int event_loop()
 		shadow_pipes_start_timer(has_to_check_again);
 
 		/* Wait for the next tracee's stop. */
-		pid = waitpid(-1, &tracee_status, __WALL);
+		pid = wait_for_event(&tracee_status);
 		saved_errno = errno;
 		shadow_pipes_defer_timer();
 		errno = saved_errno;

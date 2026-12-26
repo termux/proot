@@ -278,6 +278,10 @@ typedef struct tracee {
 	 * restore_child_regs_after_seccomp().  */
 	bool restore_regs_at_first_stop;
 
+	/* True until the event loop has checked whether this tracee has an
+	 * event to report, see wait_for_event().  */
+	bool has_to_be_checked;
+
 	/* State for the special handling of SIGSTOP.  */
 	enum {
 		SIGSTOP_IGNORED = 0,  /* Ignore SIGSTOP (once the parent is known).  */

@@ -127,6 +127,10 @@ check-test-4d8f1c63.c: test-4d8f1c63
 	$(call check_c,$<,$(PROOT) ./$<)
 	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
 
+check-test-a6d04f3e.c: test-a6d04f3e
+	$(call check_c,$<,$(PROOT) ./$<)
+	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
+
 check-test-5b1e90c7.c: test-5b1e90c7
 	$(call check_c,$<,$(PROOT) ./$<)
 	$(call check_c,$<,env PROOT_NO_SECCOMP=1 $(PROOT) ./$<)
@@ -316,6 +320,9 @@ test-3c7e5d10: test-3c7e5d10.c
 	$(Q)$(CC) $< -pthread -o $@ $(silently) || true
 
 test-4d8f1c63: test-4d8f1c63.c
+	$(Q)$(CC) $< -pthread -o $@ $(silently) || true
+
+test-a6d04f3e: test-a6d04f3e.c
 	$(Q)$(CC) $< -pthread -o $@ $(silently) || true
 
 test-5b1e90c7: test-5b1e90c7.c
