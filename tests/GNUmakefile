@@ -179,6 +179,17 @@ check-test-83a7de63.c: $(ROOTFS)/bin/test-83a7de63 test-83a7de63 setup
 	$(call check_c,test-83a7de63,env PROOT_NO_SECCOMP=1 $(PROOT) -0 -b /proc -r $(ROOTFS) /bin/test-83a7de63)
 	$(call check_c,test-83a7de63,$(PROOT) -b /proc ./test-83a7de63)
 
+check-test-8c5d2e7a.c: $(ROOTFS)/bin/test-8c5d2e7a setup | check-host-8c5d2e7a
+	$(call check_c,test-8c5d2e7a,$(PROOT) -b /proc -r $(ROOTFS) /bin/test-8c5d2e7a)
+	$(call check_c,test-8c5d2e7a,env PROOT_NO_SECCOMP=1 $(PROOT) -b /proc -r $(ROOTFS) /bin/test-8c5d2e7a)
+
+# For systems without static libraries, as Termux.  The host path of the
+# socket leads elsewhere in the guest, as it does with a guest rootfs: a
+# path that is translated twice is wrong.
+.PHONY: check-host-8c5d2e7a
+check-host-8c5d2e7a: test-8c5d2e7a setup
+	$(call check_c,test-8c5d2e7a,env TMPDIR=$(ROOTFS)/tmp $(PROOT) -b $(TMP_DIR):$(ROOTFS)/tmp -b $(ROOTFS)/bin:$(TMP_DIR) ./test-8c5d2e7a)
+
 # A binding at a name ending with a dot.  The chroot(2) check needs -0.
 check-test-6ed19497.c: $(ROOTFS)/bin/test-6ed19497 setup
 	$(call check_c,test-6ed19497,$(PROOT) -b /proc -b $(ROOTFS)/bin:/bin. -r $(ROOTFS) /bin/test-6ed19497)
@@ -353,6 +364,9 @@ test-a28246f8: test-a28246f8.c
 	$(Q)$(CC) $< -o $@ $(silently) || true
 
 test-83a7de63: test-83a7de63.c
+	$(Q)$(CC) $< -o $@ $(silently) || true
+
+test-8c5d2e7a: test-8c5d2e7a.c
 	$(Q)$(CC) $< -o $@ $(silently) || true
 
 ######################################################################

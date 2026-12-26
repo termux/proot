@@ -127,10 +127,13 @@ static void force_fork_sysexit(Tracee *tracee)
  * its stack pointer.  On the seccomp PTRACE_CONT fast path, the stack
  * pointer is given back before the syscall runs: a signal handler
  * that interrupts a blocking syscall then overwrites these data, and
- * the syscall is restarted with arguments that point to garbage.  The
- * exit stage keeps the stack pointer lowered until the syscall is
- * over and restores the original arguments, so a restarted syscall
- * is translated anew.
+ * the syscall is restarted with arguments that point to garbage.
+ * Without a handler these data are intact, but the restarted syscall
+ * gets the host paths in them translated once more; that takes no more
+ * than a signal the tracee ignores, since the kernel reports it to the
+ * tracer and interrupts the syscall for that.  The exit stage keeps
+ * the stack pointer lowered until the syscall is over and restores the
+ * original arguments, so a restarted syscall is translated anew.
  */
 static void keep_pushed_args(Tracee *tracee)
 {
@@ -2964,12 +2967,12 @@ int translate_syscall_enter(Tracee *tracee)
 		poke_reg(tracee, SYSARG_2, address);
 		poke_reg(tracee, SYSARG_3, sizeof(struct sockaddr_un));
 
-		/* The exit stage finishes this bind(2), see
+		/* connect(2) blocks as long as the backlog of the
+		 * listener is full.  bind(2) doesn't block, but its
+		 * exit stage may have to finish it, see
 		 * prepare_long_bind().  */
-		if (tracee->pending_bind != NULL) {
-			tracee->sysexit_pending = true;
-			tracee->restart_how = PTRACE_SYSCALL;
-		}
+		if (syscall_number == PR_connect || tracee->pending_bind != NULL)
+			keep_pushed_args(tracee);
 
 		status = 0;
 		break;
