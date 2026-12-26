@@ -167,6 +167,15 @@ static int remove_tracee(Tracee *tracee)
 				event = relative->as_ptracee.event4.proot.value;
 				if (relative->as_ptracee.event4.proot.pending)
 					event = handle_tracee_event(relative, event);
+
+				/* Once their tracer was told about a
+				 * signal, it was the only one that could
+				 * deliver it, as with the real ptrace.
+				 * They could remain stopped by this signal
+				 * otherwise.  */
+				if (!relative->as_ptracee.event4.ptracer.pending)
+					event = 0;
+
 				(void) restart_tracee(relative, event);
 			}
 
