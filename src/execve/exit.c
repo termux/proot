@@ -275,11 +275,26 @@ static int transfer_load_script(Tracee *tracee)
 	string3_size = (tracee->load_info->raw_path == tracee->load_info->user_path ? 0
 			: strlen(tracee->load_info->raw_path) + 1);
 
-	/* A padding will be appended at the end of the load script
-	 * (a.k.a "strings area") to ensure this latter is aligned to
-	 * a word boundary, for the sake of performance
-	 * (or 16 bytes, since AArch64 needs SP 16-bytes-aligned). */
-	padding_size = (stack_pointer - string1_size - string2_size - string3_size)
+	/* Compute the size of the load script.  */
+	script_size =
+		LOAD_STATEMENT_SIZE(*statement, open)
+		+ (LOAD_STATEMENT_SIZE(*statement, mmap)
+			* talloc_array_length(tracee->load_info->mappings))
+		+ (tracee->load_info->interp == NULL ? 0
+			: LOAD_STATEMENT_SIZE(*statement, open)
+			+ (LOAD_STATEMENT_SIZE(*statement, mmap)
+				* talloc_array_length(tracee->load_info->interp->mappings)))
+		+ (needs_executable_stack ? LOAD_STATEMENT_SIZE(*statement, make_stack_exec) : 0)
+		+ LOAD_STATEMENT_SIZE(*statement, start);
+
+	/* A padding will be appended at the end of the strings area
+	 * to ensure the beginning of the load script is aligned to a
+	 * word boundary, for the sake of performance.  The loader
+	 * starts with its stack pointer there, and AArch64 raises
+	 * SIGBUS on any access through a stack pointer that isn't
+	 * aligned to 16 bytes.  A load script isn't always a multiple
+	 * of 16 bytes, so its size matters as much as the strings.  */
+	padding_size = (stack_pointer - string1_size - string2_size - string3_size - script_size)
 #ifdef ARCH_ARM64
 		        % 16;
 #else
@@ -292,18 +307,6 @@ static int transfer_load_script(Tracee *tracee)
 	string3_address = (string3_size == 0
 			? string1_address
 			: stack_pointer - strings_size + string1_size + string2_size);
-
-	/* Compute the size of the load script.  */
-	script_size =
-		LOAD_STATEMENT_SIZE(*statement, open)
-		+ (LOAD_STATEMENT_SIZE(*statement, mmap)
-			* talloc_array_length(tracee->load_info->mappings))
-		+ (tracee->load_info->interp == NULL ? 0
-			: LOAD_STATEMENT_SIZE(*statement, open)
-			+ (LOAD_STATEMENT_SIZE(*statement, mmap)
-				* talloc_array_length(tracee->load_info->interp->mappings)))
-		+ (needs_executable_stack ? LOAD_STATEMENT_SIZE(*statement, make_stack_exec) : 0)
-		+ LOAD_STATEMENT_SIZE(*statement, start);
 
 	/* Allocate enough room for both the load script and the
 	 * strings area.  */
@@ -447,7 +450,8 @@ static int transfer_load_script(Tracee *tracee)
 	 *   | mmap file  |
 	 *   +------------+
 	 *   |   open     |
-	 *   +------------+ <- stack pointer, userarg1 (word aligned)
+	 *   +------------+ <- stack pointer, userarg1 (word aligned,
+	 *                     or 16 bytes aligned on AArch64)
 	 */
 
 	/* Remember we are in the sysexit stage, so be sure the
