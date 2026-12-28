@@ -313,7 +313,7 @@ static bool is_16bit_id_syscall(const Tracee *tracee, Sysnum sysnum)
 } while (0)
 
 typedef struct {
-	char *path;
+	int fd;
 	mode_t mode;
 } ModifiedNode;
 
@@ -412,14 +412,45 @@ static FilteredSysnum filtered_sysnums[] = {
 };
 
 /**
- * Restore the @node->mode for the given @node->path.
+ * Change the mode of the file @fd refers to.  The path it was found at
+ * can't be used: it may lead nowhere, or to another file, rename(2) does
+ * both.
+ */
+static int change_mode(int fd, mode_t mode)
+{
+	char path[64];
+
+	/* fchmod(2) refuses the descriptors opened with O_PATH.  */
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	return chmod(path, mode);
+}
+
+/**
+ * Restore the @node->mode of the file @node->fd refers to.
  *
  * Note: this is a Talloc destructor.
  */
 static int restore_mode(ModifiedNode *node)
 {
-	(void) chmod(node->path, node->mode);
+	(void) change_mode(node->fd, node->mode);
+	(void) close(node->fd);
 	return 0;
+}
+
+/**
+ * Return @mode with the permissions that are missing to simulate
+ * CAP_DAC_OVERRIDE.
+ */
+static mode_t relax_mode(mode_t mode)
+{
+	/* Add read and write permissions to everything.  */
+	mode |= (S_IRUSR | S_IWUSR);
+
+	/* Always add 'x' bit to directories */
+	if (S_ISDIR(mode))
+		mode |= S_IXUSR;
+
+	return mode;
 }
 
 /**
@@ -434,7 +465,6 @@ static void override_permissions(const Tracee *tracee, const char *path,
 	bool is_final = access->is_final;
 	ModifiedNode *node;
 	struct stat perms;
-	mode_t new_mode;
 	int status;
 
 	/* Get the meta-data: stat(2) can't succeed where lstat(2)
@@ -451,23 +481,49 @@ static void override_permissions(const Tracee *tracee, const char *path,
 	else
 		perms = *access->lstat;
 
-	/* Copy the current permissions */
-	new_mode = perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
-
-	/* Add read and write permissions to everything.  */
-	new_mode |= (S_IRUSR | S_IWUSR);
-
-	/* Always add 'x' bit to directories */
-	if (S_ISDIR(perms.st_mode))
-		new_mode |= S_IXUSR;
-
 	/* Patch the permissions only if needed.  */
-	if (new_mode == (perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)))
+	if (relax_mode(perms.st_mode) == perms.st_mode)
 		return;
+
+	/* For stat syscalls: don't touch the mode of the final component.  */
+	if (is_final) {
+		switch (get_sysnum(tracee, ORIGINAL)) {
+		case PR_fstatat64:
+		case PR_lstat:
+		case PR_lstat64:
+		case PR_newfstatat:
+		case PR_oldlstat:
+		case PR_oldstat:
+		case PR_stat:
+		case PR_stat64:
+		case PR_statfs:
+		case PR_statfs64:
+		case PR_statx:
+			return;
+
+		default:
+			break;
+		}
+	}
 
 	node = talloc_zero(tracee->ctx, ModifiedNode);
 	if (node == NULL)
 		return;
+
+	node->fd = open(path, O_PATH | O_CLOEXEC);
+	if (node->fd < 0) {
+		/* Keep only consistent nodes.  */
+		TALLOC_FREE(node);
+		return;
+	}
+
+	/* Look at the mode of the very file that was opened: another
+	 * tracee may have replaced the one seen above in the meantime,
+	 * and the new one must not get its mode.  Before Linux 3.6,
+	 * fstat(2) refuses the descriptors opened with O_PATH.  */
+	status = fstatat(node->fd, "", &perms, AT_EMPTY_PATH);
+	if (status < 0 || relax_mode(perms.st_mode) == perms.st_mode)
+		goto unchanged;
 
 	if (!is_final) {
 		/* Restore the previous mode of any non final components.  */
@@ -489,27 +545,13 @@ static void override_permissions(const Tracee *tracee, const char *path,
 			 * AT_SYMLINK_NOFOLLOW the syscall fails with EOPNOTSUPP
 			 * and leaves everything as is.  Don't hand the new mode
 			 * over to the target of the symlink, which is the file
-			 * stat(2) above looked at; restore its previous mode.  */
+			 * that was opened above; restore its previous mode.  */
 			if ((peek_reg(tracee, ORIGINAL, SYSARG_4) & AT_SYMLINK_NOFOLLOW) != 0
 			    && S_ISLNK(access->lstat->st_mode))
 				node->mode = perms.st_mode;
 			else
 				node->mode = peek_reg(tracee, ORIGINAL, SYSARG_3);
 			break;
-
-		/* For stat syscalls: don't touch the mode of the final component.  */
-		case PR_fstatat64:
-		case PR_lstat:
-		case PR_lstat64:
-		case PR_newfstatat:
-		case PR_oldlstat:
-		case PR_oldstat:
-		case PR_stat:
-		case PR_stat64:
-		case PR_statfs:
-		case PR_statfs64:
-		case PR_statx:
-			return;
 
 		/* Otherwise: restore the previous mode of the final component.  */
 		default:
@@ -518,20 +560,19 @@ static void override_permissions(const Tracee *tracee, const char *path,
 		}
 	}
 
-	node->path = talloc_strdup(node, path);
-	if (node->path == NULL) {
-		/* Keep only consistent nodes.  */
-		TALLOC_FREE(node);
-		return;
-	}
+	/* This fails if the file belongs to another user, as in /proc:
+	 * there's nothing to restore then, and each tracee that uses it
+	 * would keep a descriptor.  */
+	status = change_mode(node->fd, relax_mode(perms.st_mode) & (S_IRWXU | S_IRWXG | S_IRWXO));
+	if (status < 0)
+		goto unchanged;
 
-	/* The mode restoration works because Talloc destructors are
-	 * called in reverse order.  */
 	talloc_set_destructor(node, restore_mode);
-
-	(void) chmod(path, new_mode);
-
 	return;
+
+unchanged:
+	(void) close(node->fd);
+	TALLOC_FREE(node);
 }
 
 /**
