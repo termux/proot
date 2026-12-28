@@ -2763,14 +2763,10 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 	}
 
 	/* Point of no return, below we no longer are allowed to "return 0",
-	 * any errors will be propagated to caller
-	 *
-	 * Delete target file (we'll be replacing it).
-	 * Ignore result of unlink, file could or could not exist,
-	 * we'll report failure of open though  */
-	unlink(target_path);
+	 * any errors will be propagated to caller  */
 
-	/* Open target file for writing  */
+	/* Open target file for writing.  Like linkat(2), this fails with
+	 * EEXIST if there is something at this path already  */
 	int target_fd = open(target_path, O_WRONLY|O_CREAT|O_EXCL, stats.st_mode & 0777);
 	if (target_fd < 0) {
 		status = -errno;
@@ -2780,7 +2776,8 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 		return status;
 	}
 
-	/* Copy contents of file  */
+	/* Copy contents of file.  If this fails, remove the partial copy:
+	 * the next try would fail with EEXIST because of it  */
 	char buf[4096];
 	int nread;
 	while (0 != (nread = read(source_fd, buf, sizeof(buf)))) {
@@ -2790,6 +2787,7 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 				status = -EPERM;
 			close(source_fd);
 			close(target_fd);
+			unlink(target_path);
 			return status;
 		}
 		int pos = 0;
@@ -2801,6 +2799,7 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 					status = -EPERM;
 				close(source_fd);
 				close(target_fd);
+				unlink(target_path);
 				return status;
 			}
 			pos += nwrite;
