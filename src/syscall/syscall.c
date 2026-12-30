@@ -185,12 +185,28 @@ static bool translate_syscall_stage(Tracee *tracee, bool may_finish_at_enter)
 		 * requested by the tracee, it is not a syscall
 		 * chained by PRoot.  */
 		if (tracee->chain.syscalls == NULL) {
+			/* The previous syscall may have had no exit
+			 * stage.  What it used is released only once
+			 * this one is translated, which is likely to
+			 * use the same: both may create a file in the
+			 * same read-only directory for instance.  */
+			TALLOC_CTX *previous_syscall_ctx = tracee->syscall_ctx;
+			tracee->syscall_ctx = NULL;
+
 			save_current_regs(tracee, ORIGINAL);
 			status = translate_syscall_enter(tracee);
 			save_current_regs(tracee, MODIFIED);
 
+			TALLOC_FREE(previous_syscall_ctx);
+
 			if (may_finish_at_enter && finish_syscall_at_enter(tracee, status))
 				return true;
+
+			/* It is over if the kernel won't execute it.  */
+			if (   status < 0
+			    || (   is_voided_syscall(tracee, CURRENT)
+				&& tracee->chain.syscalls == NULL))
+				TALLOC_FREE(tracee->syscall_ctx);
 		}
 		else {
 			if (tracee->chain.sysnum_workaround_state != SYSNUM_WORKAROUND_PROCESS_REPLACED_CALL) {

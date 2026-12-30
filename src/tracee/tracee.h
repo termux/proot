@@ -339,6 +339,15 @@ typedef struct tracee {
 	 * allocations.  */
 	TALLOC_CTX *ctx;
 
+	/* Context of what has to last until the current syscall is
+	 * over: it is released when the exit stage begins or, if there's
+	 * none, once the enter stage of the next syscall was handled.
+	 * Unlike @ctx, it outlives the other stops: on some kernels
+	 * there's one between the enter stage and the execution of the
+	 * syscall.  NULL most of the time, use get_syscall_ctx() to
+	 * allocate in it.  */
+	TALLOC_CTX *syscall_ctx;
+
 	/* Context used to collect all dynamic memory allocations that
 	 * should be released once this tracee is freed.  */
 	TALLOC_CTX *life_context;
@@ -555,6 +564,7 @@ typedef struct tracee {
 #define TRACEE(a) talloc_get_type_abort(talloc_parent(talloc_parent(a)), Tracee)
 
 extern Tracee *get_tracee(const Tracee *tracee, pid_t pid, bool create);
+extern TALLOC_CTX *get_syscall_ctx(Tracee *tracee);
 extern Tracee *get_first_tracee(void);
 extern Tracee *get_stopped_ptracee(const Tracee *ptracer, pid_t pid,
 				bool only_with_pevent, word_t wait_options);

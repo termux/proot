@@ -405,6 +405,18 @@ Tracee *get_tracee(const Tracee *current_tracee, pid_t pid, bool create)
 }
 
 /**
+ * Return the context of what has to last until the current syscall of
+ * @tracee is over, or NULL if there's no memory left.
+ */
+TALLOC_CTX *get_syscall_ctx(Tracee *tracee)
+{
+	if (tracee->syscall_ctx == NULL)
+		tracee->syscall_ctx = talloc_new(tracee);
+
+	return tracee->syscall_ctx;
+}
+
+/**
  * Return the first of all the tracees, LIST_NEXT(tracee, link) is the
  * one after @tracee, or NULL if there's none.
  */

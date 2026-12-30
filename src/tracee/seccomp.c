@@ -147,6 +147,10 @@ int handle_seccomp_event(Tracee* tracee)
 
 	ret = handle_seccomp_event_common(tracee);
 
+	/* The syscall was emulated right now, or it is about to be
+	 * restarted, thus translated anew.  */
+	TALLOC_FREE(tracee->syscall_ctx);
+
 #ifdef HAS_POKEDATA_WORKAROUND
 	/* Writing in the tracee with this workaround cancels the syscall
 	 * the tracee is entering, but there's none here: don't make the
@@ -168,6 +172,7 @@ void fix_and_restart_enosys_syscall(Tracee* tracee)
 	save_current_regs(tracee, ORIGINAL_SECCOMP_REWRITE);
 
 	handle_seccomp_event_common(tracee);
+	TALLOC_FREE(tracee->syscall_ctx);
 }
 
 static int handle_seccomp_event_common(Tracee *tracee)

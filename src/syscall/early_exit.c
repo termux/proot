@@ -366,9 +366,7 @@ bool finish_syscall_at_enter(Tracee *tracee, int status)
 		set_sysnum(tracee, PR_void);
 	poke_reg(tracee, SYSARG_RESULT, result);
 
-	/* Do what the event loop does between the two stages: changes
-	 * that last as long as the enter stage are reverted here, see
-	 * override_permissions() for instance.  */
+	/* Do what the event loop does between the two stages.  */
 	TALLOC_FREE(tracee->ctx);
 	tracee->ctx = talloc_new(tracee);
 

@@ -65,6 +65,9 @@ void translate_syscall_exit(Tracee *tracee)
 	word_t syscall_result;
 	int status;
 
+	/* The kernel is done with this syscall.  */
+	TALLOC_FREE(tracee->syscall_ctx);
+
 	status = notify_extensions(tracee, SYSCALL_EXIT_START, 0, 0);
 	if (status < 0) {
 		poke_reg(tracee, SYSARG_RESULT, (word_t) status);
@@ -993,4 +996,7 @@ end:
 	status = notify_extensions(tracee, SYSCALL_EXIT_END, 0, 0);
 	if (status < 0)
 		poke_reg(tracee, SYSARG_RESULT, (word_t) status);
+
+	/* Paths may have been translated above too.  */
+	TALLOC_FREE(tracee->syscall_ctx);
 }

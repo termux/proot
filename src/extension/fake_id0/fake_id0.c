@@ -36,6 +36,7 @@
 #include <linux/auxvec.h>/* AT_,  */
 #include <sys/socket.h>  /* cmsghdr, */
 #include <linux/net.h>   /* SYS_SOCKET, SYS_GETSOCKOPT, */
+#include <sys/queue.h>   /* LIST_*, */
 
 #include "extension/extension.h"
 #include "syscall/syscall.h"
@@ -312,10 +313,31 @@ static bool is_16bit_id_syscall(const Tracee *tracee, Sysnum sysnum)
 	return 0;							\
 } while (0)
 
-typedef struct {
-	char *path;
+/* File whose permissions are relaxed for the syscalls in progress of
+ * one or more tracees.  */
+typedef struct relaxed_file {
+	/* What identifies it, unlike its path: rename(2) changes the
+	 * latter or gives it to another file.  The descriptor -- opened
+	 * with O_PATH -- also prevents the inode number from being
+	 * reused.  */
+	dev_t dev;
+	ino_t ino;
+	int fd;
+
+	/* Permissions to restore, and those set in the meantime.  */
 	mode_t mode;
-} ModifiedNode;
+	mode_t relaxed;
+
+	size_t nb_users;
+	LIST_ENTRY(relaxed_file) link;
+} RelaxedFile;
+
+static LIST_HEAD(relaxed_files, relaxed_file) relaxed_files;
+
+/* Use of a relaxed file by the current syscall of a tracee.  */
+typedef struct {
+	RelaxedFile *file;
+} RelaxedFileUse;
 
 /* List of syscalls handled by this extensions.  */
 static FilteredSysnum filtered_sysnums[] = {
@@ -412,29 +434,259 @@ static FilteredSysnum filtered_sysnums[] = {
 };
 
 /**
- * Restore the @node->mode for the given @node->path.
+ * Return the relaxed file @statl is about, NULL if there's none.
+ */
+static RelaxedFile *find_relaxed_file(const struct stat *statl)
+{
+	RelaxedFile *file;
+
+	LIST_FOREACH(file, &relaxed_files, link) {
+		if (file->ino == statl->st_ino && file->dev == statl->st_dev)
+			return file;
+	}
+
+	return NULL;
+}
+
+/**
+ * Change the permissions of the file @fd refers to.
+ */
+static int change_mode(int fd, mode_t mode)
+{
+	char path[64];
+
+	/* fchmod(2) refuses the descriptors opened with O_PATH.  */
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	return chmod(path, mode & 07777);
+}
+
+/**
+ * Get the metadata of the file @fd refers to.
+ */
+static int stat_fd(int fd, struct stat *statl)
+{
+	/* Before Linux 3.6, fstat(2) refuses the descriptors opened
+	 * with O_PATH.  */
+	return fstatat(fd, "", statl, AT_EMPTY_PATH);
+}
+
+/**
+ * Restore the permissions of @file if no syscall needs them to be
+ * relaxed anymore.
+ */
+static void release_relaxed_file(RelaxedFile *file)
+{
+	struct stat statl;
+
+	if (file->nb_users != 0)
+		return;
+
+	/* Leave them as is if they were changed in the meantime.  */
+	if (stat_fd(file->fd, &statl) < 0 || (statl.st_mode & 07777) == file->relaxed)
+		(void) change_mode(file->fd, file->mode);
+
+	(void) close(file->fd);
+	LIST_REMOVE(file, link);
+	TALLOC_FREE(file);
+}
+
+/**
+ * The syscall that used @use->file is over.
  *
  * Note: this is a Talloc destructor.
  */
-static int restore_mode(ModifiedNode *node)
+static int remove_relaxed_file_use(RelaxedFileUse *use)
 {
-	(void) chmod(node->path, node->mode);
+	use->file->nb_users--;
+	release_relaxed_file(use->file);
 	return 0;
 }
 
 /**
- * Force permissions of @path to "rwx" during the path translation of
- * current @tracee's syscall, in order to simulate CAP_DAC_OVERRIDE.
- * The original permissions are restored through talloc destructors.
- * See HostPathAccess for the meaning of @access.
+ * Relax the permissions of @file, whose current ones are @mode.
  */
-static void override_permissions(const Tracee *tracee, const char *path,
+static int relax_file(RelaxedFile *file, mode_t mode)
+{
+	/* Add read and write permissions to everything, and always add
+	 * 'x' bit to directories.  */
+	mode_t relaxed = (mode & (S_IRWXU | S_IRWXG | S_IRWXO)) | S_IRUSR | S_IWUSR
+			| (S_ISDIR(mode) ? S_IXUSR : 0);
+
+	if (change_mode(file->fd, relaxed) < 0)
+		return -errno;
+
+	file->mode = mode & 07777;
+	file->relaxed = relaxed;
+
+	return 0;
+}
+
+/**
+ * Open the file at @path and relax its permissions if they lack some of
+ * the @needed ones.  This function returns NULL if there's nothing to do
+ * or if this isn't possible, because it belongs to another user for
+ * instance.
+ */
+static RelaxedFile *new_relaxed_file(const char *path, mode_t needed)
+{
+	RelaxedFile *file;
+	struct stat statl;
+	int fd;
+
+	fd = open(path, O_PATH | O_CLOEXEC);
+	if (fd < 0)
+		return NULL;
+
+	/* Look at the file that was opened: another tracee may have
+	 * replaced the one at @path since PRoot has looked at it.  */
+	if (stat_fd(fd, &statl) < 0 || (statl.st_mode & needed) == needed)
+		goto error;
+
+	file = talloc_zero(NULL, RelaxedFile);
+	if (file == NULL)
+		goto error;
+
+	file->dev = statl.st_dev;
+	file->ino = statl.st_ino;
+	file->fd  = fd;
+
+	if (relax_file(file, statl.st_mode) < 0) {
+		TALLOC_FREE(file);
+		goto error;
+	}
+
+	LIST_INSERT_HEAD(&relaxed_files, file, link);
+	return file;
+
+error:
+	(void) close(fd);
+	return NULL;
+}
+
+/**
+ * Return the permissions the current syscall of @tracee needs its owner
+ * to have on a component of the path it was given: the final one if
+ * @is_final is true, a directory if @is_directory is true.  Relaxing
+ * permissions is expensive and other processes can see it, so this has
+ * to be avoided whenever the kernel would be satisfied with the actual
+ * ones.  In doubt, all the permissions are needed.
+ */
+static mode_t get_needed_permissions(const Tracee *tracee, bool is_final, bool is_directory)
+{
+	/* PRoot itself may have to list a directory on the way.  */
+	const mode_t search = S_IRUSR | S_IXUSR;
+	const mode_t all = S_IRUSR | S_IWUSR | (is_directory ? S_IXUSR : 0);
+	const mode_t read = (is_directory ? search : S_IRUSR);
+	int flags;
+
+	switch (get_sysnum(tracee, ORIGINAL)) {
+	case PR_open:
+	case PR_openat:
+	case PR_openat2:
+		/* PRoot turns openat2(2) into openat(2) before it
+		 * translates the path.  */
+		flags = (int) peek_reg(tracee, CURRENT,
+				get_sysnum(tracee, ORIGINAL) == PR_open ? SYSARG_2 : SYSARG_3);
+		if ((flags & O_PATH) != 0)
+			return read;
+
+		/* A new file may be created in this directory.  */
+		if (!is_final)
+			return ((flags & O_CREAT) != 0 ? all : search);
+
+		return ((flags & O_ACCMODE) == O_RDONLY && (flags & O_TRUNC) == 0 ? read : all);
+
+	case PR_chdir:
+	case PR_execve:
+	case PR_execveat:
+	case PR_fchdir:
+	case PR_getxattr:
+	case PR_inotify_add_watch:
+	case PR_lgetxattr:
+	case PR_listxattr:
+	case PR_llistxattr:
+		return read;
+
+	case PR_access:
+	case PR_faccessat:
+	case PR_faccessat2:
+		if (!is_final)
+			return search;
+
+		/* Not even root may execute a file nobody can execute,
+		 * hence X_OK matters for directories only.  */
+		flags = (int) peek_reg(tracee, ORIGINAL,
+				get_sysnum(tracee, ORIGINAL) == PR_access ? SYSARG_2 : SYSARG_3);
+		return (((flags & R_OK) != 0 ? S_IRUSR : 0)
+			| ((flags & W_OK) != 0 ? S_IWUSR : 0)
+			| ((flags & X_OK) != 0 && is_directory ? S_IXUSR : 0));
+
+	case PR_fstatat64:
+	case PR_lstat:
+	case PR_lstat64:
+	case PR_newfstatat:
+	case PR_oldlstat:
+	case PR_oldstat:
+	case PR_readlink:
+	case PR_readlinkat:
+	case PR_stat:
+	case PR_stat64:
+	case PR_statfs:
+	case PR_statfs64:
+	case PR_statx:
+		return (is_final ? 0 : search);
+
+	/* The caller has to own the file, its permissions don't
+	 * matter.  */
+	case PR_chmod:
+	case PR_chown:
+	case PR_chown32:
+	case PR_fchmodat:
+	case PR_fchmodat2:
+	case PR_fchownat:
+	case PR_lchown:
+	case PR_lchown32:
+	case PR_utimensat:
+#ifdef USERLAND
+		/* A meta file may be created in this directory.  */
+		return (is_final ? 0 : all);
+#else
+		return (is_final ? 0 : search);
+#endif
+
+	/* The directories a file is removed from or added to have to be
+	 * writable, not the file itself.  That's not true for a renamed
+	 * directory: its ".." entry changes.  */
+	case PR_rename:
+	case PR_renameat:
+	case PR_renameat2:
+	case PR_unlink:
+	case PR_unlinkat:
+		return (is_directory ? all : 0);
+
+	/* PRoot may have to read the file to emulate the hard link.  */
+	case PR_link:
+	case PR_linkat:
+		return (is_directory ? all : S_IRUSR);
+
+	default:
+		return all;
+	}
+}
+
+/**
+ * Relax the permissions of @path during the path translation of current
+ * @tracee's syscall, in order to simulate CAP_DAC_OVERRIDE.  They are
+ * restored once this syscall is over.  See HostPathAccess for the
+ * meaning of @access.
+ */
+static void override_permissions(Tracee *tracee, Config *config, const char *path,
 				const HostPathAccess *access)
 {
-	bool is_final = access->is_final;
-	ModifiedNode *node;
+	RelaxedFileUse *use;
+	RelaxedFile *file;
 	struct stat perms;
-	mode_t new_mode;
+	mode_t needed;
 	int status;
 
 	/* Get the meta-data: stat(2) can't succeed where lstat(2)
@@ -444,6 +696,10 @@ static void override_permissions(const Tracee *tracee, const char *path,
 		return;
 
 	if (S_ISLNK(access->lstat->st_mode)) {
+		/* Is it worth looking at the file it leads to?  */
+		if (get_needed_permissions(tracee, access->is_final, true) == 0)
+			return;
+
 		status = stat(path, &perms);
 		if (status < 0)
 			return;
@@ -451,87 +707,105 @@ static void override_permissions(const Tracee *tracee, const char *path,
 	else
 		perms = *access->lstat;
 
-	/* Copy the current permissions */
-	new_mode = perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
+	needed = get_needed_permissions(tracee, access->is_final, S_ISDIR(perms.st_mode));
 
-	/* Add read and write permissions to everything.  */
-	new_mode |= (S_IRUSR | S_IWUSR);
-
-	/* Always add 'x' bit to directories */
-	if (S_ISDIR(perms.st_mode))
-		new_mode |= S_IXUSR;
-
-	/* Patch the permissions only if needed.  */
-	if (new_mode == (perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)))
+	/* The current permissions can't be relied on if they are relaxed
+	 * for another syscall: they may be restored before this one is
+	 * executed.  */
+	file = find_relaxed_file(&perms);
+	if (   (perms.st_mode & needed) == needed
+	    && (file == NULL || (file->mode & needed) == needed))
 		return;
 
-	node = talloc_zero(tracee->ctx, ModifiedNode);
-	if (node == NULL)
+	if (file == NULL) {
+		file = new_relaxed_file(path, needed);
+		if (file == NULL)
+			return;
+	}
+	else if ((perms.st_mode & needed) != needed && relax_file(file, perms.st_mode) < 0)
 		return;
 
-	if (!is_final) {
-		/* Restore the previous mode of any non final components.  */
-		node->mode = perms.st_mode;
+	use = talloc_zero(get_syscall_ctx(tracee), RelaxedFileUse);
+	if (use == NULL) {
+		release_relaxed_file(file);
+		return;
+	}
+
+	use->file = file;
+	file->nb_users++;
+	talloc_set_destructor(use, remove_relaxed_file_use);
+
+	if (!S_ISDIR(perms.st_mode))
+		config->is_file_relaxed = true;
+}
+
+/**
+ * The current syscall of @tracee is about to change the permissions of
+ * a file: if they are relaxed for another syscall, remember the new ones
+ * so that they aren't lost once this latter is over.
+ */
+static void remember_new_mode(const Tracee *tracee)
+{
+	char path[PATH_MAX];
+	RelaxedFile *file;
+	struct stat statl;
+	int flags = 0;
+	word_t mode;
+	int fd = -1;
+	int status;
+
+	/* That's rare.  */
+	if (LIST_EMPTY(&relaxed_files))
+		return;
+
+	path[0] = '\0';
+	status = 0;
+
+	switch (get_sysnum(tracee, CURRENT)) {
+	case PR_chmod:
+		status = read_string(tracee, path, peek_reg(tracee, CURRENT, SYSARG_1), PATH_MAX);
+		mode = peek_reg(tracee, CURRENT, SYSARG_2);
+		break;
+
+	case PR_fchmod:
+		fd = (int) peek_reg(tracee, CURRENT, SYSARG_1);
+		mode = peek_reg(tracee, CURRENT, SYSARG_2);
+		flags = AT_EMPTY_PATH;
+		break;
+
+	case PR_fchmodat2:
+		flags = (int) peek_reg(tracee, CURRENT, SYSARG_4);
+		/* Fall through.  */
+	case PR_fchmodat:
+		fd = (int) peek_reg(tracee, CURRENT, SYSARG_1);
+		status = read_string(tracee, path, peek_reg(tracee, CURRENT, SYSARG_2), PATH_MAX);
+		mode = peek_reg(tracee, CURRENT, SYSARG_3);
+		break;
+
+	default:
+		return;
+	}
+	if (status < 0 || status >= PATH_MAX)
+		return;
+
+	if (path[0] != '\0') {
+		/* A translated path is absolute.  */
+		status = fstatat(AT_FDCWD, path, &statl, flags & AT_SYMLINK_NOFOLLOW);
 	}
 	else {
-		switch (get_sysnum(tracee, ORIGINAL)) {
-		/* For chmod syscalls: restore the new mode of the final component.  */
-		case PR_chmod:
-			node->mode = peek_reg(tracee, ORIGINAL, SYSARG_2);
-			break;
-
-		case PR_fchmodat:
-			node->mode = peek_reg(tracee, ORIGINAL, SYSARG_3);
-			break;
-
-		case PR_fchmodat2:
-			/* The mode of a symlink can't be changed: with
-			 * AT_SYMLINK_NOFOLLOW the syscall fails with EOPNOTSUPP
-			 * and leaves everything as is.  Don't hand the new mode
-			 * over to the target of the symlink, which is the file
-			 * stat(2) above looked at; restore its previous mode.  */
-			if ((peek_reg(tracee, ORIGINAL, SYSARG_4) & AT_SYMLINK_NOFOLLOW) != 0
-			    && S_ISLNK(access->lstat->st_mode))
-				node->mode = perms.st_mode;
-			else
-				node->mode = peek_reg(tracee, ORIGINAL, SYSARG_3);
-			break;
-
-		/* For stat syscalls: don't touch the mode of the final component.  */
-		case PR_fstatat64:
-		case PR_lstat:
-		case PR_lstat64:
-		case PR_newfstatat:
-		case PR_oldlstat:
-		case PR_oldstat:
-		case PR_stat:
-		case PR_stat64:
-		case PR_statfs:
-		case PR_statfs64:
-		case PR_statx:
+		/* It fails otherwise.  */
+		if ((flags & AT_EMPTY_PATH) == 0)
 			return;
 
-		/* Otherwise: restore the previous mode of the final component.  */
-		default:
-			node->mode = perms.st_mode;
-			break;
-		}
+		snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee->pid, fd);
+		status = stat(path, &statl);
 	}
-
-	node->path = talloc_strdup(node, path);
-	if (node->path == NULL) {
-		/* Keep only consistent nodes.  */
-		TALLOC_FREE(node);
+	if (status < 0)
 		return;
-	}
 
-	/* The mode restoration works because Talloc destructors are
-	 * called in reverse order.  */
-	talloc_set_destructor(node, restore_mode);
-
-	(void) chmod(path, new_mode);
-
-	return;
+	file = find_relaxed_file(&statl);
+	if (file != NULL)
+		file->mode = mode & 07777;
 }
 
 /**
@@ -892,9 +1166,9 @@ static int handle_sysenter_end(Tracee *tracee, Config *config)
 		 * first and then reopens it via /proc/self/fd/N with real
 		 * access flags.  Skip the substitution in that case — the
 		 * kernel reopens the underlying file with the requested
-		 * flags, and override_permissions() ran during the original
-		 * O_PATH open so the file is still accessible to the real
-		 * uid. */
+		 * flags, and override_permissions() has just looked at this
+		 * file through /proc/<pid>/fd/<N>, so it is accessible to
+		 * the real uid. */
 		{
 			char fdinfo_path[64];
 			char line[64];
@@ -1429,6 +1703,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		config->fsgid = gid;
 		config->caps_active = (uid == 0);
 		config->keep_caps = false;
+		config->is_file_relaxed = false;
 			/* Set the umask to the typical linux value. */
 			config->umask = 022;
 #ifdef USERLAND
@@ -1475,7 +1750,7 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 		/* Force permissions if the tracee was supposed to
 		 * have the capability.  */
 		if (config->euid == 0) /* TODO: || HAS_CAP(DAC_OVERRIDE) */
-			override_permissions(tracee, (char*) data1,
+			override_permissions(tracee, config, (const char *) data1,
 					(const HostPathAccess *) data2);
 		return 0;
 	}
@@ -1533,6 +1808,18 @@ int fake_id0_callback(Extension *extension, ExtensionEvent event, intptr_t data1
 	case SYSCALL_ENTER_END: {
 		Tracee *tracee = TRACEE(extension);
 		Config *config = talloc_get_type_abort(extension->config, Config);
+
+		remember_new_mode(tracee);
+
+		/* The permissions of a file are restored right after
+		 * this syscall: the next one of this tracee may come
+		 * much later, and others can see them.  This costs a
+		 * stop, which isn't worth it for a directory: a lot of
+		 * files can be created or removed in the same one.  */
+		if (config->is_file_relaxed) {
+			config->is_file_relaxed = false;
+			request_sysexit(tracee);
+		}
 
 		return handle_sysenter_end(tracee, config);
 	}
