@@ -2806,6 +2806,12 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 		}
 	}
 
+	/* The umask of PRoot was applied to the mode given to open(2), and
+	 * the set-user-ID and set-group-ID bits have to be set last: writing
+	 * clears them.  An error is ignored, as not all filesystems store a
+	 * mode  */
+	(void) fchmod(target_fd, stats.st_mode & 07777);
+
 	/* Copy successful, nothing more to be done for this syscall  */
 	close(source_fd);
 	close(target_fd);
