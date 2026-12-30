@@ -2710,6 +2710,108 @@ static void translated_path(Extension *extension, char translated_path[PATH_MAX]
 }
 
 /**
+ * Give the name @path -- a host path -- to a copy of the regular file
+ * @source_fd, which @stats describes.  Like linkat(2), this fails with
+ * -EEXIST if there is something at this path already.  The copy is made
+ * under a temporary name in the same directory: if PRoot is killed
+ * meanwhile, an incomplete file doesn't stay at @path, where it would
+ * make the next try fail.  This function returns -errno if an error
+ * occured, otherwise 0.
+ */
+static int copy_to_new_name(int source_fd, const struct stat *stats, const char path[PATH_MAX])
+{
+	char temporary[PATH_MAX];
+	char buffer[64 * 1024];
+	struct stat existing;
+	const char *slash;
+	ssize_t written;
+	ssize_t size;
+	ssize_t done;
+	int status;
+	int fd;
+	int i;
+
+	slash = strrchr(path, '/');
+	if (slash == NULL)
+		return -EINVAL;
+
+	/* Don't copy the file for nothing, open(2) checks this for good
+	 * below.  */
+	if (lstat(path, &existing) == 0)
+		return -EEXIST;
+
+	for (i = 0; ; i++) {
+		if (i >= 100)
+			return -EAGAIN;
+
+		/* Note: this can't be mistaken for the final name of a
+		 * faked hard link, c.f. get_link_count().  */
+		status = snprintf(temporary, PATH_MAX, "%.*s/%scopy.%d.%d",
+				(int) (slash - path), path, PREFIX, (int) getpid(), i);
+		if (status < 0 || status >= PATH_MAX)
+			return -ENAMETOOLONG;
+
+		fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
+			return -errno;
+	}
+
+	while ((size = read(source_fd, buffer, sizeof(buffer))) > 0) {
+		for (done = 0; done < size; done += written) {
+			written = write(fd, buffer + done, size - done);
+			if (written <= 0) {
+				status = written < 0 ? -errno : -EIO;
+				goto error;
+			}
+		}
+	}
+	if (size < 0) {
+		status = -errno;
+		goto error;
+	}
+
+	/* The set-user-ID and set-group-ID bits have to be set last, as
+	 * writing clears them.  An error is ignored: not all filesystems
+	 * store a mode.  */
+	(void) fchmod(fd, stats->st_mode & 07777);
+
+	/* Some filesystems report write errors only now.  */
+	status = close(fd);
+	fd = -1;
+	if (status < 0) {
+		status = -errno;
+		goto error;
+	}
+
+	/* rename(2) replaces what is at the new name, and renameat2(2) can't
+	 * be used on Android, c.f. rename_noreplace() in syscall/socket.c.
+	 * So take the name first, with an empty file: only this one is
+	 * replaced.  */
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		status = -errno;
+		goto error;
+	}
+
+	if (rename(temporary, path) < 0) {
+		status = -errno;
+		(void) unlink(path);
+		goto error;
+	}
+
+	close(fd);
+	return 0;
+
+error:
+	if (fd >= 0)
+		close(fd);
+	(void) unlink(temporary);
+	return status;
+}
+
+/**
  * Handler for linkat(..., "/proc/X/fd/Y", ..., AT_SYMLINK_FOLLOW)
  *
  * Returns:
@@ -2765,56 +2867,12 @@ static int handle_linkat_from_proc_fd(Tracee *tracee) {
 	/* Point of no return, below we no longer are allowed to "return 0",
 	 * any errors will be propagated to caller  */
 
-	/* Open target file for writing.  Like linkat(2), this fails with
-	 * EEXIST if there is something at this path already  */
-	int target_fd = open(target_path, O_WRONLY|O_CREAT|O_EXCL, stats.st_mode & 0777);
-	if (target_fd < 0) {
-		status = -errno;
-		if (status >= 0)
-			status = -EPERM;
-		close(source_fd);
+	status = copy_to_new_name(source_fd, &stats, target_path);
+	close(source_fd);
+	if (status < 0)
 		return status;
-	}
-
-	/* Copy contents of file.  If this fails, remove the partial copy:
-	 * the next try would fail with EEXIST because of it  */
-	char buf[4096];
-	int nread;
-	while (0 != (nread = read(source_fd, buf, sizeof(buf)))) {
-		if (nread < 0) {
-			status = -errno;
-			if (status >= 0)
-				status = -EPERM;
-			close(source_fd);
-			close(target_fd);
-			unlink(target_path);
-			return status;
-		}
-		int pos = 0;
-		while (pos < nread) {
-			int nwrite = write(target_fd, buf + pos, nread - pos);
-			if (nwrite <= 0) {
-				status = -errno;
-				if (status >= 0)
-					status = -EPERM;
-				close(source_fd);
-				close(target_fd);
-				unlink(target_path);
-				return status;
-			}
-			pos += nwrite;
-		}
-	}
-
-	/* The umask of PRoot was applied to the mode given to open(2), and
-	 * the set-user-ID and set-group-ID bits have to be set last: writing
-	 * clears them.  An error is ignored, as not all filesystems store a
-	 * mode  */
-	(void) fchmod(target_fd, stats.st_mode & 07777);
 
 	/* Copy successful, nothing more to be done for this syscall  */
-	close(source_fd);
-	close(target_fd);
 	return 1;
 }
 
