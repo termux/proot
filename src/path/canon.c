@@ -272,6 +272,7 @@ static int canonicalize_in(Tracee *tracee, const char *root, const char *user_pa
 			continue;
 		}
 
+	resolve:
 		status = join_paths(2, scratch_path, guest_path, component);
 		if (status < 0)
 			return status;
@@ -374,8 +375,15 @@ static int canonicalize_in(Tracee *tracee, const char *root, const char *user_pa
 		}
 
 		status = readlink(host_path, scratch_path, sizeof(scratch_path));
-		if (status < 0)
+		if (status < 0) {
+			/* Most likely another process has just removed
+			 * this link, or replaced it with something else:
+			 * look at this component again.  */
+			if ((errno == EINVAL || errno == ENOENT)
+			    && ++symlinks_followed <= MAXSYMLINKS)
+				goto resolve;
 			return -errno;
+		}
 		else if (status == sizeof(scratch_path))
 			return -ENAMETOOLONG;
 		scratch_path[status] = '\0';
@@ -412,8 +420,17 @@ static int canonicalize_in(Tracee *tracee, const char *root, const char *user_pa
 			return status;
 
 		/* Here, 'guest_path' shouldn't be a symlink anymore,
-		 * unless it is a named file descriptor.  */
-		assert(status != 1 || sscanf(guest_path, "/proc/%*d/fd/%d", &status) == 1);
+		 * unless it is a named file descriptor, or another
+		 * process has just put a symlink there.  Follow the
+		 * latter too, the kernel would do so on the host.  */
+		if (status == 1 && sscanf(guest_path, "/proc/%*d/fd/%d", &status) != 1) {
+			strcpy(scratch_path, guest_path);
+
+			/* An absolute path is relative to @root here.  */
+			if (root != NULL && strcmp(root, "/") != 0)
+				substitute_path_prefix(scratch_path, strlen(root), "/", 1);
+			goto canon;
+		}
 	}
 
 	/* At the exit stage of the first level of recursion,
